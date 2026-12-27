@@ -1,6 +1,6 @@
 # vivo X23（PD1809 / V1809A）BL 解锁 与 临时 Root 工具包
 
-> **在 vivo X23 真机上实测通过的无竞态、确定性 Bootloader（BL）解锁方案**——全程只在内存中操作安全芯片程序 `keymaster64`，不烧硬件熔丝、不刷写任何系统分区、不用 9008 线刷，解锁后 `fastboot getvar unlocked` 实测返回 **`unlocked: yes`**，`fastboot oem device-info` 实测返回 **`Device unlocked: true`**。同时完整附带研究过程中使用的**临时 Root 工具包**。
+> **在 vivo X23 真机上实测通过的无竞态、确定性 Bootloader（BL）解锁方案**——全程只在内存中操作安全芯片程序 `keymaster64`，不烧硬件熔丝、不刷写任何系统分区、不用 9008 线刷，解锁后 `fastboot getvar unlocked` 实测返回 **`unlocked: yes`**，`fastboot oem device-info` 实测返回 **`Device unlocked: true`**。同时完整附带研究过程中使用的**临时 Root 工具包**，以及解锁后**刷入第三方系统（LineageOS 18.1 GSI）实测踩坑与完整解决方案**。
 
 ---
 
@@ -131,6 +131,21 @@ Enforcing
 
 ---
 
+## 第三部分：BL 解锁后刷入第三方系统（GSI）踩坑与解决方案
+
+vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多道厂商底层限制。我们已在真机上成功刷入并稳定启动 **LineageOS 18.1（Android 11）Vanilla GSI**（冷启动 ~45s，`sys.boot_completed=1`，0 崩溃，Wi-Fi / 基带 / 双摄 / 32 项传感器全正常），并将全流程遇到的关键问题与逆向解法完整整理在：
+
+👉 **[《vivo X23（PD1809 / V1809A）刷入第三方系统（GSI）踩坑记录与完整解决方案》](docs/GSI_FLASHING_TROUBLESHOOTING_zh.md)**
+
+核心踩坑速览：
+1. **ABL 验签拒启 & `vbmeta` `flags=2/3` 必报 `Load Error`**：需 `fastboot flash avb_custom_key` 注入自定义 RSA-2048 公钥，并使用 **`flags=1`（`HASHTREE_DISABLED`）** 签名 `vbmeta`（不能用 `flags=2/3` 关闭顶层校验）。
+2. **vivo 内核隐藏 PID 1 杀手导致 5 秒重启循环**：原厂 `4.9.112-perf+` 内核在 `emulation_proc_handler` 后埋有反第三方系统 Hook，会拦截 Android 10+ 两阶段 `init` 的第二次 `execve` 并触发 `Attempted to kill init!` Kernel Panic；需对 `Image` 精确打 5 条指令补丁（`0x1bc48` / `0x1bc50..54` / `0x1bf1c..20`）并清理 DTB 中 `/vendor` 的 `,avb` 标志。
+3. **高通 Keymaster 3.0 校验 `boot.img` 头 `os_version` 导致卡开机动画**：必须把 `boot.img` 偏移 `0x2c` 处的 `os_version` 改为与目标 GSI 一致的 Android 版本与安全补丁日期（如 LineageOS 18.1 / 2024-01 为 `0x16000181`），否则 `keymaster@3.0` 报 `Configure failed` 导致 `system_server` 崩溃循环。
+4. **`fastboot -w` 与 `vendor` 强制加密坑**：`userdata` 实际按 **F2FS** 挂载，不能用 `fastboot -w` 格成 ext4，需刷入干净 F2FS 镜像并移除 `vendor/etc/fstab.qcom` 中的 `forceencrypt=footer`。
+5. **Recovery 调试与 Magisk 签名注意**：ABL 裁剪了 `fastboot boot` / `fastboot reboot recovery`，且自制 ADB Recovery 需修正 `init.rc` 中 `mkdir /dev/usb-ffs/adb` 顺序并签名；后续给 `boot.img` 打 Magisk 补丁后也必须重新使用 `avb_custom_key` 签名 AVB Hash Footer。
+
+---
+
 ## 目录结构
 
 ```text
@@ -146,7 +161,10 @@ Enforcing
 ├── temp_root/                 # 临时 Root 脚本、payload 与说明文档（贡献者：minimax m4）
 │   ├── restore-full-root.ps1 / redeploy.ps1 / check-root.ps1 / su.ps1 / root.ps1
 │   └── payload/
-├── docs/                      # 完整中文方法论文档与验证说明
+├── docs/                      # 完整中文方法论文档、验证说明与第三方系统（GSI）刷机排障指南
+│   ├── BL_UNLOCK_METHOD_zh.md
+│   ├── GSI_FLASHING_TROUBLESHOOTING_zh.md
+│   └── VERIFICATION_LOGS.md
 └── evidence/                  # 序列号脱敏后的真机验证日志 + 解锁前原始锁状态 BTMK 4096B 备份
 ```
 
@@ -162,4 +180,4 @@ Enforcing
 
 The BL unlock exploits three memory vulnerabilities inside the stock `keymaster64` TA (RSA import `0x10b` OOB write, EC `0x111` sequential OOB write, HMAC `0x112` stack over-read) to obtain live `base`, arbitrary read/write, patch 5 GOT entries in RAM (`qsee_is_sw_fuse_blown` + 4 shared-buffer wrappers → `mov x0, xzr; ret`), and invoke native `0x202`/`0x203` RPMB DeviceInfo commands to set only `+0xd`/`+0xe` to `1` (verified by fresh readback + auto-rollback, zero hardware fuses blown, no partition flashing).
 
-Usage: see Part 1 (`bl_unlock/run_vkm_tool.py`) and Part 2 (`temp_root/restore-full-root.ps1`) above. **Warning**: unlocking invalidates `/data` encryption keys (factory reset required on next Android boot). Never relock BL with non-stock images. Use only on devices you own.
+Usage: see Part 1 (`bl_unlock/run_vkm_tool.py`), Part 2 (`temp_root/restore-full-root.ps1`), and Part 3 (`docs/GSI_FLASHING_TROUBLESHOOTING_zh.md`, covering verified LineageOS 18.1 GSI booting fixes: `avb_custom_key` + `flags=1` `vbmeta`, 5-instruction kernel `4.9.112-perf+` PID-1 kill-hook patch, Keymaster 3.0 `boot.img` `os_version` header alignment, F2FS `userdata` & `fstab.qcom` no-FDE) above. **Warning**: unlocking invalidates `/data` encryption keys (factory reset required on next Android boot). Never relock BL with non-stock images. Use only on devices you own.
