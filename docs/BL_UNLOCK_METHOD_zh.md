@@ -1,4 +1,4 @@
-> **BL Unlock Contributor**: `kimik3.2flash` · **Maintainer**: [yxd137396](https://github.com/yxd137396)
+> **BL Unlock Contributor**: `kimik3.2flash` · **Maintainer**: [sunlitcity](https://github.com/sunlitcity)
 >
 > Device serial numbers in this document are redacted (`REDACTED_SERIAL`) for privacy.
 

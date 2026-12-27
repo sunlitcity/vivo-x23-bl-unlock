@@ -1,5 +1,5 @@
 """simple_sh.py — Minimal root socket helper for temporary root daemon on 127.0.0.1:31337.
-BL unlock contributor: kimik3.2flash · Maintainer: yxd137396.
+BL unlock contributor: kimik3.2flash · Maintainer: sunlitcity.
 For Magisk/KernelSU users (no port 31337), use run_vkm_tool.py --exec-mode su instead.
 """
 import shutil, socket, subprocess, time, os

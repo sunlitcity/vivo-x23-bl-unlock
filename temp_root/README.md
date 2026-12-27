@@ -1,4 +1,4 @@
-> **Contributor**: `minimax m4` (temporary root toolkit) · **Repo**: https://github.com/yxd137396/vivo-x23-bl-unlock
+> **Contributor**: `minimax m4` (temporary root toolkit) · **Repo**: https://github.com/sunlitcity/vivo-x23-bl-unlock
 >
 > Note: Install Google `platform-tools` and make sure `adb` is in your PATH (or place `platform-tools` under `temp_root/tools/platform-tools/`).
 

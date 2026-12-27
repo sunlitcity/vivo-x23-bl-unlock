@@ -2,7 +2,7 @@
 
 | 角色 | 署名 | 贡献范围 |
 |---|---|---|
-| **仓库维护者 / Maintainer** | **[yxd137396](https://github.com/yxd137396)** | 提供真机设备与测试协调、开源仓库维护与发布 |
+| **仓库维护者 / Maintainer** | **[sunlitcity](https://github.com/sunlitcity)** | 提供真机设备与测试协调、开源仓库维护与发布 |
 | **临时 Root 工具包贡献者** | **`minimax m4`** | 用户态临时 Root 提权工具包（`temp_root/`）、`payload` 二进制与载荷逻辑（`bcall4`、`argvhold`、`base_patched2.apk` 等）、`deploy_root.sh`、恢复脚本与使用文档 |
 | **BL 解锁方法与漏洞链贡献者** | **`kimik3.2flash`** | 无竞态 `keymaster64` 内存利用链（`bl_unlock/vkm_reusable.c`）、无损 HMAC `0x112` 基址泄露、`aw` 自校准、`ar` 引导、GOT 熔丝与共享缓冲区检查绕过、原生 `0x202`/`0x203` `'BTMK'` 读写与验证逻辑、完整中文方法文档 |
 

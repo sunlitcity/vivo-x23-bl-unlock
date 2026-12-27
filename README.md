@@ -8,7 +8,7 @@
 
 | 角色 | 贡献者 | 贡献内容 |
 |---|---|---|
-| **仓库维护者 / Maintainer** | **[yxd137396](https://github.com/yxd137396)** | 真机环境提供与测试、仓库维护与开源整理 |
+| **仓库维护者 / Maintainer** | **[sunlitcity](https://github.com/sunlitcity)** | 真机环境提供与测试、仓库维护与开源整理 |
 | **临时 Root 工具包贡献者** | **`minimax m4`** | 用户态临时 Root 提权工具包、`payload` 载荷（`bcall4`、`argvhold` 等）与恢复脚本、文档（位于 `temp_root/`） |
 | **BL 解锁方法与漏洞链贡献者** | **`kimik3.2flash`** | 无损 HMAC 栈泄露基址、`aw`/`ar` 内存读写原语链、GOT 熔丝与共享缓冲门禁绕过、原生 `0x202`/`0x203` `'BTMK'` 读写解锁方法与文档（位于 `bl_unlock/` 与 `docs/`） |
 
@@ -107,7 +107,8 @@ python run_vkm_tool.py --mode 3 --use-prebuilt --exec-mode su
 在仓库根目录下执行：
 ```powershell
 # 一键恢复临时 root（自动识别连接的手机，约 30-90 秒）：
-.	emp_rootestore-full-root.ps1
+.	emp_root
+estore-full-root.ps1
 
 # 自检 root 通道与 su 域：
 .	emp_root\check-root.ps1
@@ -155,7 +156,7 @@ Enforcing
 
 **vivo X23 (`PD1809` / `V1809A`, SDM710) non-racing bootloader unlock & temporary root toolkit**, verified on real hardware (`unlocked: yes`, `Device unlocked: true`, `ro.boot.flash.locked=0`, `vbmeta.device_state=unlocked`, `verifiedbootstate=orange`).
 
-- **Maintainer / Owner**: [yxd137396](https://github.com/yxd137396)
+- **Maintainer / Owner**: [sunlitcity](https://github.com/sunlitcity)
 - **Temporary Root Toolkit Contributor**: **`minimax m4`** (`temp_root/`)
 - **BL Unlock Method & Exploit Chain Contributor**: **`kimik3.2flash`** (`bl_unlock/`)
 

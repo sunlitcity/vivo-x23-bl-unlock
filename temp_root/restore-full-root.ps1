@@ -13,7 +13,7 @@
   注意：屏幕若有密码，请先手动解锁后再运行本脚本。
 #>
 param([string]$Serial = '')
-# Contributor: minimax m4 (temporary root toolkit); repo maintainer: yxd137396
+# Contributor: minimax m4 (temporary root toolkit); repo maintainer: sunlitcity
 
 $ErrorActionPreference = 'Continue'
 $root = $PSScriptRoot
