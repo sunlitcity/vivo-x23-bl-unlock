@@ -1,0 +1,97 @@
+#!/bin/sh
+export PATH=/bin:/sbin
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+log() {
+    echo "[X23-INIT] $*" > /dev/kmsg 2>/dev/null || true
+    echo "[X23-INIT] $*" > /dev/tty1 2>/dev/null || true
+}
+
+start_usb_composite() {
+    G=/sys/kernel/config/usb_gadget/x23
+    if [ ! -d "$G" ]; then
+        mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409"
+        echo 0x1d6b > "$G/idVendor"
+        echo 0x0104 > "$G/idProduct"
+        echo 0x0100 > "$G/bcdDevice"
+        echo 0x0200 > "$G/bcdUSB"
+        # Composite IAD class so Windows 11 natively loads BOTH UsbNcm AND usbser (COM port)!
+        echo 0xef > "$G/bDeviceClass"
+        echo 0x02 > "$G/bDeviceSubClass"
+        echo 0x01 > "$G/bDeviceProtocol"
+        echo "x23mainline001" > "$G/strings/0x409/serialnumber"
+        echo "vivo-x23" > "$G/strings/0x409/manufacturer"
+        echo "X23 Linux 7.4 Server (NCM+Serial)" > "$G/strings/0x409/product"
+        echo "NCM+ACM" > "$G/configs/c.1/strings/0x409/configuration"
+        echo 500 > "$G/configs/c.1/MaxPower"
+
+        # Function 1: CDC-NCM USB Ethernet (usb0)
+        mkdir -p "$G/functions/ncm.usb0"
+        echo "02:18:09:23:00:01" > "$G/functions/ncm.usb0/host_addr"
+        echo "02:18:09:23:00:02" > "$G/functions/ncm.usb0/dev_addr"
+        ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/"
+
+        # Function 2: CDC-ACM USB Serial Console (ttyGS0)
+        mkdir -p "$G/functions/acm.ttyGS0"
+        ln -sf "$G/functions/acm.ttyGS0" "$G/configs/c.1/"
+
+        UDC=""
+        for t in 1 2 3 4 5; do
+            for u in /sys/class/udc/*; do
+                [ -e "$u" ] || continue
+                UDC="${u##*/}"
+                break 2
+            done
+            sleep 1
+        done
+        log "UDC=$UDC"
+        [ -n "$UDC" ] && echo "$UDC" > "$G/UDC"
+    fi
+    sleep 1
+    ip link set lo up 2>/dev/null || true
+    ip link set usb0 up 2>/dev/null || true
+    ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+}
+
+log "Booting Linux $(uname -r) on vivo X23..."
+start_usb_composite
+
+# Load verified CPUFreq L3 + UFS QMP PHY modules after core buses are up
+log "Loading icc-osm-l3.ko & phy-qcom-qmp-ufs.ko..."
+busybox insmod /lib/modules/icc-osm-l3.ko 2>/dev/null || true
+busybox insmod /lib/modules/phy-qcom-qmp-ufs.ko 2>/dev/null || true
+
+# Wait up to 8 seconds for UFS system partition with /etc/x23-linux-root
+FOUND=""
+for i in 1 2 3 4 5 6 7 8; do
+    mdev -s 2>/dev/null || true
+    for dev in /dev/sda7 /dev/sda* /dev/sde* /dev/sdb* /dev/sdc* /dev/sdd* /dev/sdf*; do
+        [ -b "$dev" ] || continue
+        if mount -o rw "$dev" /newroot 2>/dev/null; then
+            if [ -f /newroot/etc/x23-linux-root ]; then
+                FOUND="$dev"
+                log "Found X23 Linux rootfs on $dev!"
+                break 2
+            fi
+            umount /newroot 2>/dev/null || true
+        fi
+    done
+    sleep 1
+done
+
+if [ -n "$FOUND" ]; then
+    log "Switching root to Alpine Linux ($FOUND)..."
+    umount /sys/kernel/config 2>/dev/null || true
+    umount /proc 2>/dev/null || true
+    umount /sys 2>/dev/null || true
+    exec switch_root /newroot /sbin/init
+fi
+
+log "Rootfs not found! Starting rescue shells on ttyGS0 + 172.16.42.1:23"
+[ -c /dev/ttyGS0 ] && (while true; do /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1; sleep 1; done) &
+while true; do
+    nc -lk -p 23 -e /bin/sh 2>/dev/null || sleep 2
+done

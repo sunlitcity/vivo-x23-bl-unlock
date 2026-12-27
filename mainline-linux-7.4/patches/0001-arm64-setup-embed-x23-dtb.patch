@@ -1,0 +1,65 @@
+--- a/arch/arm64/kernel/setup.c	2026-12-28 00:01:47.339511531 +0800
++++ b/arch/arm64/kernel/setup.c	2026-12-28 01:06:37.031602939 +0800
+@@ -167,6 +167,45 @@
+ 		pr_warn("Large number of MPIDR hash buckets detected\n");
+ }
+ 
++
++#include <linux/libfdt.h>
++__asm__(
++	".section .rodata, \"a\"\n"
++	".balign 8\n"
++	".globl __x23_dtb_start\n"
++	"__x23_dtb_start:\n"
++	".incbin \"/root/x23_mainline/x23_embedded.dtb\"\n"
++	".globl __x23_dtb_end\n"
++	"__x23_dtb_end:\n"
++	".previous\n"
++);
++extern unsigned char __x23_dtb_start[];
++extern unsigned char __x23_dtb_end[];
++static unsigned char x23_fdt_buf[131072] __aligned(8);
++
++static void __init *x23_prepare_mainline_fdt(void *abl_fdt, phys_addr_t *out_phys)
++{
++	size_t dtb_sz = (size_t)(__x23_dtb_end - __x23_dtb_start);
++	if (dtb_sz == 0 || dtb_sz > sizeof(x23_fdt_buf) - 4096)
++		return abl_fdt;
++	memcpy(x23_fdt_buf, __x23_dtb_start, dtb_sz);
++	if (fdt_open_into(x23_fdt_buf, x23_fdt_buf, sizeof(x23_fdt_buf)) == 0) {
++		if (abl_fdt && fdt_check_header(abl_fdt) == 0) {
++			int src_mem = fdt_path_offset(abl_fdt, "/memory");
++			int dst_mem = fdt_path_offset(x23_fdt_buf, "/memory");
++			if (src_mem >= 0 && dst_mem >= 0) {
++				int rlen = 0;
++				const void *rprop = fdt_getprop(abl_fdt, src_mem, "reg", &rlen);
++				if (rprop && rlen > 0)
++					fdt_setprop(x23_fdt_buf, dst_mem, "reg", rprop, rlen);
++			}
++		}
++		fdt_pack(x23_fdt_buf);
++	}
++	*out_phys = __pa_symbol(x23_fdt_buf);
++	return x23_fdt_buf;
++}
++
+ static void __init setup_machine_fdt(phys_addr_t dt_phys)
+ {
+ 	int size = 0;
+@@ -180,6 +219,7 @@
+ 	 * dt_virt is a fixmap address, hence __pa(dt_virt) can't be used.
+ 	 * Pass dt_phys directly.
+ 	 */
++	dt_virt = x23_prepare_mainline_fdt(dt_virt, &dt_phys);
+ 	if (!early_init_dt_scan(dt_virt, dt_phys)) {
+ 		pr_crit("\n"
+ 			"Error: invalid device tree blob: PA=%pa, VA=%px, size=%d bytes\n"
+@@ -197,7 +237,7 @@
+ 	}
+ 
+ 	/* Early fixups are done, map the FDT as read-only now */
+-	fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
++	/* x23 embedded fdt lives in kernel .data */
+ 
+ 	name = of_flat_dt_get_machine_name();
+ 	if (!name)

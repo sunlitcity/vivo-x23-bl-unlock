@@ -1,0 +1,11 @@
+{
+  "storage-driver": "overlay2",
+  "data-root": "/srv/docker",
+  "firewall-backend": "nftables",
+  "ip6tables": false,
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}

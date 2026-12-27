@@ -1,6 +1,6 @@
 # vivo X23（PD1809 / V1809A）BL 解锁 与 临时 Root 工具包
 
-> **在 vivo X23 真机上实测通过的无竞态、确定性 Bootloader（BL）解锁方案**——全程只在内存中操作安全芯片程序 `keymaster64`，不烧硬件熔丝、不刷写任何系统分区、不用 9008 线刷，解锁后 `fastboot getvar unlocked` 实测返回 **`unlocked: yes`**，`fastboot oem device-info` 实测返回 **`Device unlocked: true`**。同时完整附带研究过程中使用的**临时 Root 工具包**，以及解锁后**刷入第三方系统（LineageOS 18.1 GSI）实测踩坑与完整解决方案**。
+> **在 vivo X23 真机上实测通过的无竞态、确定性 Bootloader（BL）解锁方案**——全程只在内存中操作安全芯片程序 `keymaster64`，不烧硬件熔丝、不刷写任何系统分区、不用 9008 线刷，解锁后 `fastboot getvar unlocked` 实测返回 **`unlocked: yes`**，`fastboot oem device-info` 实测返回 **`Device unlocked: true`**。同时完整附带研究过程中使用的**临时 Root 工具包**，以及解锁后**刷入第三方系统（LineageOS 18.1 GSI）实测踩坑与完整解决方案**，以及**完全脱离 Android 的裸机原生主线 Linux `7.4.0` + Alpine 3.25 服务器移植源码与完整排障指南**。
 
 ---
 
@@ -146,6 +146,27 @@ vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多
 
 ---
 
+---
+
+## 第四部分：裸机原生主线 Linux 7.4.0 服务器移植（脱离 Android / 非 chroot）
+
+已将 vivo X23（`PD1809`，SDM670 / 8 GB RAM / 128 GB UFS 2.1）成功移植为**裸机原生主线 Linux `7.4.0` + Alpine Linux `3.25.1`（aarch64）高性能无头服务器**，实机完整点亮 **8 核硬件变频、7.4 GB 内存（开机仅占 ~110 MB）、114 GB UFS 2.1（`/` 4.9 GB + `/srv` 109 GB，写速 144 MB/s）、原生 Docker `29.10.2`（`overlay2` + `cgroups v2` + `nftables`）、WCN3990 双频 Wi-Fi（`wlan0`）、PM660 充电管理、AMOLED 纯黑防烧屏，以及 Windows 11 免驱 USB 复合双通道（CDC-NCM 网卡 + CDC-ACM 应急串口 `ttyGS0` 同时在线）**。
+
+👉 完整设备树、内核补丁、打包脚本与 9 大核心踩坑排障实录见：
+- **[《vivo X23（PD1809 / V1809A）裸机原生主线 Linux 7.4.0 服务器移植与踩坑实录》](docs/MAINLINE_LINUX_74_PORTING_zh.md)**
+- 源码与脚本目录：[`mainline-linux-7.4/`](mainline-linux-7.4/)
+
+核心踩坑速览：
+1. **ARM64 `text_offset=0x0` 被 2018 年版 ABL 静默拒载**：必须将 `Image` 头偏移 `0x08` 改回 **`0x80000`**。
+2. **ABL 拒载主线 DTB 与空白 DTBO**：保留原厂 `boot` 外壳与 7 个附加 DTB 过 ABL 校验，通过 `arch/arm64/kernel/setup.c` 内嵌主线 `sdm670-vivo-x23.dtb` 并动态复制 ABL `/memory` 节点，配合 `CONFIG_INITRAMFS_FORCE=y` 接管引导。
+3. **ABL Gzip 解析器拒载 `FLG=0x04`（`FEXTRA`）且不允许末尾补零**：打包脚本需在压缩前向 `Image` 末尾试探追加 `0..63` 个零字节，使 `gzip -9` 产出的流天然满足 **`FLG=0x00` 且长度 4 字节对齐**并紧贴 `0xd00dfeed`。
+4. **24 MB TrustZone 保留区缺口与 SMMU Bypass**：原厂 `tz_mem` 延伸到 `0x8a700000`（比上游多 24 MB），另需保留 `secure_dsp_mem@9fd00000` 并开启 `arm_smmu.disable_bypass=0`、关闭 KASLR 与 EFI。
+5. **128 GB UFS 与 8 核变频鸡生蛋死锁**：将 `phy-qcom-qmp-ufs.ko` 和 `icc-osm-l3.ko` 放进 initramfs 加载，瞬间识别全部 UFS 分区与双簇调频。
+6. **WCN3990 双频 Wi-Fi 5 级打通**：补齐 `mss_pil`/`smp2p`/`aoss_qmp`/`pdc_reset`/`apss_shared` 节点，避开 TZ 冲突将 `rmtfs_mem` 放在空闲内存 `0x9b800000`，以**只读模式 `rmtfs -P -r`** 消除 40 秒 Modem DSP 崩溃，由内核 `qcom_pd_mapper` + `tqftpserv` 喂入 `wlanmdsp.mbn`，并在设备树加入 **`qcom,snoc-host-cap-8bit-quirk;`** 解决 `host capability request rejected: 1`。
+7. **原生 Docker 29 与 USB 应急串口**：补齐 `nft_fib_ipv4`/`xt_MASQUERADE` 模块并开启 `net.ipv4.ip_forward=1`；使用 USB ConfigFS IAD 复合设备（`ncm.usb0` + `acm.ttyGS0`）实现网卡 SSH 与 `COM` 串口同时免驱在线，防止网络配崩失联。
+
+---
+
 ## 目录结构
 
 ```text
@@ -164,7 +185,15 @@ vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多
 ├── docs/                      # 完整中文方法论文档、验证说明与第三方系统（GSI）刷机排障指南
 │   ├── BL_UNLOCK_METHOD_zh.md
 │   ├── GSI_FLASHING_TROUBLESHOOTING_zh.md
+│   ├── MAINLINE_LINUX_74_PORTING_zh.md
 │   └── VERIFICATION_LOGS.md
+├── mainline-linux-7.4/        # 裸机原生主线 Linux 7.4.0 服务器移植源码（设备树、补丁、配置、打包脚本与 Alpine 脚本）
+│   ├── dts/sdm670-vivo-x23.dts
+│   ├── patches/0001-arm64-setup-embed-x23-dtb.patch
+│   ├── config/server.fragment
+│   ├── initramfs/init
+│   ├── scripts/pack_x23_boot.py
+│   └── alpine/
 └── evidence/                  # 序列号脱敏后的真机验证日志 + 解锁前原始锁状态 BTMK 4096B 备份
 ```
 
@@ -180,4 +209,5 @@ vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多
 
 The BL unlock exploits three memory vulnerabilities inside the stock `keymaster64` TA (RSA import `0x10b` OOB write, EC `0x111` sequential OOB write, HMAC `0x112` stack over-read) to obtain live `base`, arbitrary read/write, patch 5 GOT entries in RAM (`qsee_is_sw_fuse_blown` + 4 shared-buffer wrappers → `mov x0, xzr; ret`), and invoke native `0x202`/`0x203` RPMB DeviceInfo commands to set only `+0xd`/`+0xe` to `1` (verified by fresh readback + auto-rollback, zero hardware fuses blown, no partition flashing).
 
-Usage: see Part 1 (`bl_unlock/run_vkm_tool.py`), Part 2 (`temp_root/restore-full-root.ps1`), and Part 3 (`docs/GSI_FLASHING_TROUBLESHOOTING_zh.md`, covering verified LineageOS 18.1 GSI booting fixes: `avb_custom_key` + `flags=1` `vbmeta`, 5-instruction kernel `4.9.112-perf+` PID-1 kill-hook patch, Keymaster 3.0 `boot.img` `os_version` header alignment, F2FS `userdata` & `fstab.qcom` no-FDE) above. **Warning**: unlocking invalidates `/data` encryption keys (factory reset required on next Android boot). Never relock BL with non-stock images. Use only on devices you own.
+Usage: see Part 1 (`bl_unlock/run_vkm_tool.py`), Part 2 (`temp_root/restore-full-root.ps1`), and Part 3 (`docs/GSI_FLASHING_TROUBLESHOOTING_zh.md`, covering verified LineageOS 18.1 GSI booting fixes: `avb_custom_key` + `flags=1` `vbmeta`, 5-instruction kernel `4.9.112-perf+` PID-1 kill-hook patch, Keymaster 3.0 `boot.img` `os_version` header alignment, F2FS `userdata` & `fstab.qcom` no-FDE) above. **Warning**: unlocking invalidates `/data` encryption keys (factory reset required on next Android boot). Never relock BL with non-stock images. Also includes Part 4 (docs/MAINLINE_LINUX_74_PORTING_zh.md & mainline-linux-7.4/): a verified bare-metal **Mainline Linux 7.4.0 + Alpine 3.25 headless server** port (8-core CPUFreq, 7.4 GB RAM, 114 GB UFS 2.1, native Docker 29 with overlay2/cgroups v2/nftables, WCN3990 dual-band Wi-Fi via mss_pil + read-only mtfs + 	qftpserv + qcom,snoc-host-cap-8bit-quirk, PM660 charging, and USB ConfigFS composite CDC-NCM Ethernet + CDC-ACM 	tyGS0 serial console). Use only on devices you own.
+

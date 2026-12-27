@@ -1,0 +1,52 @@
+#!/bin/sh
+# Bring up PM660 charging, Qualcomm WCN3990 Wi-Fi (wlan0), OLED black-out, and auto-connect Wi-Fi
+(
+    # 1. Charging telemetry
+    modprobe qcom-spmi-rradc 2>/dev/null || true
+
+    # 2. Load Qualcomm IPC/Reset/RMTFS/PD-Mapper/MSS/Wi-Fi stack
+    for ko in \
+        /lib/modules/$(uname -r)/extra/rmtfs_mem.ko \
+        /lib/modules/$(uname -r)/extra/qcom-apcs-ipc-mailbox.ko \
+        /lib/modules/$(uname -r)/extra/reset-qcom-aoss.ko \
+        /lib/modules/$(uname -r)/extra/smp2p.ko \
+        /lib/modules/$(uname -r)/extra/qcom_aoss.ko \
+        /lib/modules/$(uname -r)/extra/qcom_pdr_msg.ko \
+        /lib/modules/$(uname -r)/extra/pdr_interface.ko \
+        /lib/modules/$(uname -r)/extra/qcom_pd_mapper.ko; do
+        [ -f "$ko" ] && insmod "$ko" 2>/dev/null || true
+    done
+    modprobe reset_qcom_pdc 2>/dev/null || true
+    modprobe qrtr_smd 2>/dev/null || true
+    modprobe qcom_q6v5_mss 2>/dev/null || true
+    modprobe ath10k_snoc 2>/dev/null || true
+
+    # 3. Start read-only RMTFS + TFTP firmware server before booting MSS DSP
+    pgrep -x rmtfs >/dev/null || rmtfs -P -r >/var/log/rmtfs.log 2>&1 &
+    pgrep -x tqftpserv >/dev/null || tqftpserv >/var/log/tqftpserv.log 2>&1 &
+    sleep 2
+
+    # 4. Boot Modem/WLAN Hexagon DSP
+    if [ -w /sys/class/remoteproc/remoteproc0/state ]; then
+        STATE=$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)
+        [ "$STATE" = "offline" ] && echo start > /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true
+    fi
+
+    # 5. Wait up to 20s for wlan0, assign stable MAC, connect if configured
+    for i in $(seq 1 20); do
+        [ -d /sys/class/net/wlan0 ] && break
+        sleep 1
+    done
+    if [ -d /sys/class/net/wlan0 ]; then
+        ip link set wlan0 down 2>/dev/null || true
+        ip link set dev wlan0 address 02:18:09:23:aa:01 2>/dev/null || true
+        ip link set wlan0 up 2>/dev/null || true
+        if [ -s /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+            wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf >/var/log/wpa.log 2>&1
+            udhcpc -b -i wlan0 -x hostname:x23-server >/var/log/udhcpc-wlan0.log 2>&1 &
+        fi
+    fi
+
+    # 6. Clear AMOLED framebuffer to pure black (#000000) to prevent burn-in & save power
+    [ -c /dev/fb0 ] && dd if=/dev/zero of=/dev/fb0 bs=1M count=10 2>/dev/null || true
+) &

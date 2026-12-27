@@ -1,0 +1,12 @@
+#!/bin/sh
+ip link set usb0 up 2>/dev/null || true
+ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+{
+    echo ""
+    echo "=========================================="
+    echo "  vivo X23 Bare-Metal Mainline Linux Server"
+    echo "  Kernel : $(uname -r)"
+    echo "  CPU/RAM: $(nproc) cores / $(free -h | awk '/Mem:/{print $2}')"
+    echo "  USB IP : 172.16.42.1 (ssh root@172.16.42.1)"
+    echo "=========================================="
+} > /dev/tty1 2>/dev/null || true

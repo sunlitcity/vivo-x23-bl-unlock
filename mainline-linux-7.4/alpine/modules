@@ -1,0 +1,9 @@
+qrtr_smd
+ath10k_snoc
+nft_fib
+nft_fib_ipv4
+xt_MASQUERADE
+xt_addrtype
+xt_conntrack
+xt_comment
+qcom-spmi-rradc

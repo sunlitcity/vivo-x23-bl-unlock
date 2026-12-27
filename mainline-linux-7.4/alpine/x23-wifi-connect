@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+if [ $# -lt 2 ]; then
+    echo "Usage: x23-wifi-connect <SSID> <PASSWORD>"
+    exit 1
+fi
+SSID="$1"
+PASS="$2"
+mkdir -p /etc/wpa_supplicant
+cat > /etc/wpa_supplicant/wpa_supplicant.conf << CONF
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+country=CN
+CONF
+wpa_passphrase "$SSID" "$PASS" >> /etc/wpa_supplicant/wpa_supplicant.conf
+chmod 600 /etc/wpa_supplicant/wpa_supplicant.conf
+killall wpa_supplicant udhcpc 2>/dev/null || true
+ip link set wlan0 up
+wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf
+udhcpc -i wlan0 -x hostname:x23-server -t 10 -n
+ip -br a show wlan0
+ntpd -n -q -p ntp.aliyun.com 2>/dev/null || true

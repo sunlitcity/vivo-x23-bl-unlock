@@ -1,0 +1,172 @@
+# vivo X23（PD1809 / V1809A）裸机原生主线 Linux 7.4.0 服务器移植与踩坑实录
+
+> **实机验证环境**：vivo X23 标准版（`PD1809` / `V1809A`，高通骁龙 670 / `sdm670`，8 GB LPDDR4X，128 GB 三星 UFS 2.1，WCN3990 双频 Wi-Fi，PM660 + PM660L PMIC）。  
+> **最终形态**：**完全脱离 Android、非 chroot / proot**，真机裸金属启动 **主线 Linux `7.4.0` + Alpine Linux `3.25.1`（aarch64）** 无头高性能微型服务器——支持 8 核硬件调频、7.4 GB 可用内存、114 GB UFS 2.1 存储、原生 Docker `29.10.2`（`overlay2` + `cgroups v2` + `nftables`）、WCN3990 双频 Wi-Fi、PM660 充电管理，以及 **USB 复合设备（CDC-NCM 免驱网卡 + CDC-ACM 串口终端 `ttyGS0` 同时在线）**。
+
+---
+
+## 1. 硬件支持矩阵（真机实测）
+
+| 子系统 | 状态 | 实测细节 |
+| :--- | :--- | :--- |
+| **SoC / 8 核 CPU 调频** | ✅ 正常 | 高通 SDM670（6×小核 `0.30–1.71 GHz` + 2×大核 `0.30–2.00 GHz`），`qcom-cpufreq-hw` + `icc-osm-l3`，`schedutil` 调度 |
+| **内存** | ✅ 正常 | 8 GB 物理内存，系统可用 **`7.4 GB`**，开机仅占 ~110 MB（剩余 **> 7.0 GB**） |
+| **128 GB UFS 2.1 闪存** | ✅ 正常 | 三星 `KM8V7001JM-B810`（1-lane），`ufshcd-qcom` + `phy-qcom-qmp-ufs`，实测顺序写入 **~135–144 MB/s**；`/`（`sda7` `4.9 GB`）+ `/srv`（`sda16` `109.0 GB`） |
+| **USB 网卡 + 串口双通道** | ✅ 正常 | `a600000.dwc3` + ConfigFS IAD 复合设备：Windows 11 原生免驱同时识别 **`UsbNcm Host Device`**（`172.16.42.1` SSH，`1–2 ms` 延迟）与 **`USB 串行设备 (COMx)`**（`/dev/ttyGS0` `115200 8N1` 登录终端） |
+| **WCN3990 双频 Wi-Fi** | ✅ 正常 | `remoteproc@4080000`（`qcom_q6v5_mss`）+ 内核 `qcom_pd_mapper` + 只读 `rmtfs -P -r` + `tqftpserv` + `ath10k_snoc`（启用 `qcom,snoc-host-cap-8bit-quirk`），实测支持 2.4G/5G 扫描与硬件加密 |
+| **原生容器引擎 Docker** | ✅ 正常 | Docker `29.10.2` + Compose `5.8.1`，`overlay2`、`cgroups v2`、`nftables`、`seccomp`，数据根目录 `/srv/docker` |
+| **充电与电源管理** | ✅ 正常 | `pm660_charger`（`qcom-smbx-charger`）+ `qcom-spmi-rradc` 正常上报充电状态与电压电流；`tsens` / `pm660-thermal` 温控正常（待机 36–37°C） |
+| **OLED 屏幕防烧屏** | ✅ 正常 | `simple-framebuffer@9c000000` 可输出早期控制台，开机脚本自动刷黑 `/dev/fb0`（AMOLED 全像素熄灭，降低功耗且防烧屏） |
+| **蓝牙 / 相机 / 基带通话 / 音频** | ⏭️ 刻意省略 | 本次面向极致性能无头服务器，刻意不加载无关外设驱动以保持零额外开销 |
+
+---
+
+## 2. 移植全流程踩坑实录与根因解决方案（核心干货）
+
+> 这一部分完整记录了从 `v1` 到 `v19b` 逐个攻克 vivo X23（2018 年老旧高通 ABL）与主线 Linux `7.4.0` 之间 **9 个最致命的坑**，可供所有同代高通 SDM670 / SDM710 / SDM845 机型移植主线 Linux 参考。
+
+### 坑 1：ARM64 `text_offset = 0x0` 导致 ABL 静默拒载并在 ~4.9 秒弹回 Fastboot
+
+- **现象**：编译出的主线 Linux `7.4.0` `Image.gz` 无论怎么精简配置、甚至把内核入口替换成死循环指令 `b .`（`0x14000000`），启动后只亮 4.9 秒 vivo Logo 就退回 Fastboot（完全没有跳转到内核入口）。而拿原厂 4.9 内核改 `b .` 却能永久卡住证明已成功跳转。
+- **根因**：从 Linux 5.8 开始，ARM64 `Image` 文件头偏移 `0x08` 处的 `text_offset` 改为 `0x0`（要求 Bootloader 自行按 2 MB 对齐）。但 vivo X23 的 2018 年版 `LinuxLoader.efi`（ABL）明确拒绝 `text_offset == 0x0`（同时 `0x200000` 会把解包地址推高触发越界检查）。
+- **解决方案**：打包 `Image` 前将偏移 `0x08` 处的 8 字节小端 `text_offset` 改为 **`0x80000`**（原厂 4.9 内核的值）。Linux `7.4.0` 的 `arch/arm64/kernel/pi/map_kernel.c` 原生兼容非 2 MB 对齐的 `pa_base`，改完后 `b .` 探针立刻卡死在 `stext`，证明 ABL 100% 跳转成功！详见 [`pack_x23_boot.py`](../mainline-linux-7.4/scripts/pack_x23_boot.py)。
+
+---
+
+### 坑 2：ABL 拒绝直接附加主线 DTB 与空白 DTBO（`ufdt apply overlay` 失败）
+
+- **现象**：把主线 `sdm670-vivo-x23.dtb` 直接拼在 `Image.gz` 后，或者清空 `dtbo` 分区，ABL 在 `Device Tree update` / `ufdt apply overlay` 阶段直接报错回弹。此外上游 `sdm670.dtsi` 使用 `/memory@80000000`，而 ABL 只往 `/memory` 写物理内存条表。
+- **解决方案（外壳透明兼容 + 内核自嵌 DTB 架构）**：
+  1. **保留原厂 `dtbo` 分区不动**，外层 `boot.img` 完整沿用原厂头、**原厂 7 个附加 DTB** 与原厂 ramdisk 占位，只替换里面的 `Image.gz`，并重新计算 boot 头 SHA-1 与自定义 `avb_custom_key` RSA-2048 签名——ABL 校验与 Overlay 合并 100% 放行。
+  2. **在 `arch/arm64/kernel/setup.c` 中通过 `.incbin` 将主线 `sdm670-vivo-x23.dtb` 直接嵌进内核 `.rodata`**，在 `setup_machine_fdt()` 调用 `early_init_dt_scan()` 之前，用 `libfdt` 从 ABL 传入的活体 FDT 里动态复制 `/memory` 的 `reg` 属性（完整 8 GB 内存分布）到我们的主线 DTB，再把主线 DTB 交给内核扫描！补丁见 [`0001-arm64-setup-embed-x23-dtb.patch`](../mainline-linux-7.4/patches/0001-arm64-setup-embed-x23-dtb.patch)。
+  3. 开启 `CONFIG_INITRAMFS_FORCE=y` 和 `CONFIG_CMDLINE_FORCE=y`，强制忽略 ABL 传入的 Android 原厂 ramdisk 与 `console=null`，直通内置 BusyBox initramfs。
+
+---
+
+### 坑 3：极其隐蔽的 ABL Gzip 解析器 Bug——拒载 `FLG = 0x04`（`FEXTRA`）且不允许末尾补零
+
+- **现象**：同样一份内核源码，某次编译（`v10`/`v12`/`v15`）秒开机，下次只改了 1 个配置（`v11`/`v13`/`v14`/`v16`/`v17`）却在 `start_kernel()` 之前直接弹回 Fastboot，且 `pstore/ramoops` 完全为空。
+- **根因（二进制头逐字节对比破案）**：
+  1. 最初打包脚本在 `Image.gz` 末尾补了 1–3 个 `0x00` 字节做 4 字节对齐，导致 ABL 解压完 gzip 流后紧接着读到 `0x000000d0` 而不是 DTB 魔数 `0xd00dfeed`，直接判定找不到附加 DTB。
+  2. 随后改用 RFC 1952 标准 `FEXTRA`（Gzip 头第 4 字节 `FLG = 0x04`）在头部内部对齐，结果 **凡是 `FLG = 0x04` 的镜像 100% 回弹，凡是 `FLG = 0x00` 且长度天然 4 字节对齐的镜像 100% 秒开机**！vivo 2018 年版 ABL 的精简 gzip 头解析器根本没实现 `FEXTRA` 跳过逻辑。
+- **解决方案**：在压缩前给原始 ARM64 `Image` 末尾试探追加 `0..63` 个零字节（ARM64 `Image` 头部记录了真实 `image_size`，末尾多余零字节无害），直到标准 `gzip.compress(..., compresslevel=9)` 产出的流**同时满足 `FLG == 0x00` 且 `len(img_gz) % 4 == 0`**，紧贴 `0xd00dfeed`。改完后从此 100% 一次点亮！
+
+---
+
+### 坑 4：上游 `sdm670.dtsi` 漏掉 24 MB TrustZone 保留区 + SMMU Bypass 与 KASLR 触发硬复位
+
+- **现象**：ABL 成功跳转到内核后，早期初始化阶段触发 SoC 瞬间硬复位。
+- **根因**：
+  1. 上游 `sdm670.dtsi` 的 `tz_mem` 只保留了 `0x86200000` 长度 `0x2d00000`（到 `0x88f00000`），而 vivo X23 原厂 `boot_dtb_0.dts` 的 `removed_region@85fc0000` 长度高达 `0x4740000`（一直到 **`0x8a700000`**），足足多出 **24 MB 受 TZ 保护的内存**！主线内核一旦把它当普通 RAM 分配就会立刻触发 TZ/XPU 硬复位；此外还有 `secure_dsp_mem@9fd00000`（12 MB）也必须保留。
+  2. Bootloader 启动时屏幕 `cont_splash` DMA 通道处于活跃状态，如果 `CONFIG_ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT=y`，`arm-smmu` 探针一打开就会截断活跃流引发硬复位。
+  3. 老旧 ABL 环境下关闭 `CONFIG_RANDOMIZE_BASE`（KASLR）与 `CONFIG_EFI` 可避免早期页表/重定位兼容问题。
+- **解决方案**：在 [`sdm670-vivo-x23.dts`](../mainline-linux-7.4/dts/sdm670-vivo-x23.dts) 中用 `/delete-node/ &tz_mem;` 覆盖为精确匹配原厂范围的 `tz@86200000`（大小 `0x4500000`）与 `secure-dsp@9fd00000`（大小 `0xc00000`）；内核配置关闭 `CONFIG_ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT`、`CONFIG_RANDOMIZE_BASE`、`CONFIG_EFI`，启动参数加入 `arm_smmu.disable_bypass=0 clk_ignore_unused pd_ignore_unused`。
+
+---
+
+### 坑 5：ABL 启动失败后的 `Load Error` 脏状态
+
+- **现象**：只要某次 `fastboot continue` 启动失败退回 Fastboot，之后即便刷回 100% 已知正常的 `boot.img`，直接 `fastboot continue` 仍会报 `FAILED (remote: 'Failed to load image from partition: Load Error')`。
+- **解决方案**：每次刷完 `boot` 准备引导前，先执行一次 `fastboot reboot bootloader` 重置 ABL 内部状态，等待重新上线后再执行 `fastboot continue`。
+
+---
+
+### 坑 6：128 GB UFS 闪存与 8 核调频在 initramfs 阶段的“鸡生蛋”死锁
+
+- **现象**：内核启动成功且 USB 网卡 `ping 172.16.42.1` 通了，但 `/dev/sd*` 全空无法挂载 Alpine 根文件系统，且 CPU 调频 `policy0`/`policy6` 缺失。查看 `dmesg` 发现 `ufshcd-qcom` 和 `qcom-cpufreq-hw` 均处于 `deferred probe`。
+- **根因**：`arm64` 默认配置将 `CONFIG_PHY_QCOM_QMP_UFS` 与 `CONFIG_INTERCONNECT_QCOM_OSM_L3` 编译为 `.ko` 模块，而 `.ko` 模块存在 UFS 硬盘的 `/lib/modules/` 里，形成了死锁；并且部分高通驱动（如 `CONFIG_QCOM_LMH`）若强行改为内置可能触碰受保护寄存器。
+- **解决方案**：保持主内核最小且稳定，将 `icc-osm-l3.ko` 和 `phy-qcom-qmp-ufs.ko` 打包进 `initramfs/lib/modules/`，在 `/init` 中等核心总线就绪后 `insmod` 加载——8 核硬件变频（`1.71G / 2.00G`）和三星 128 GB UFS 全部分区（`/dev/sda7` system、`/dev/sda16` userdata、`/dev/sde9` boot）瞬间全部识别上线！
+
+---
+
+### 坑 7：WCN3990 双频 Wi-Fi（`wlan0`）的完整 5 级打通链路
+
+在 SDM670 主线 Linux 上点亮高通 WCN3990 Wi-Fi 需要一整条精密的跨核协作链路，每少一环都会卡死：
+
+1. **补齐 Hexagon Modem/WLAN 协处理器设备树节点**：上游 `sdm670.dtsi` 尚未包含 `mss_pil`（`remoteproc@4080000`），通过比对原厂 `boot_dtb_0.dts` 与 `sdm845.dtsi`，逐一核对确认 `tcsr_regs_1@1f60000`、`pdc_reset@b2e0000`、`aoss_reset@c2a0000`、`aoss_qmp@c300000`、`apss_shared@17990000`、`smp2p-mpss`、`glink-edge` 与 `mss_pil` 的寄存器与中断号完全一致，全部加入设备树（驱动保持 `=m` 模块化，零开机风险），并从只读挂载的原厂 `modem` 分区（`/dev/sde4`）提取 `mba.mbn`、`modem.mdt`、`modem.b00..b29`、`wlanmdsp.mbn` 放到 `/lib/firmware/`。
+2. **避开 TZ 冲突安置 `rmtfs_mem` 共享内存**：上游 `sdm845.dtsi` 把 `rmtfs_mem` 放在 `0x88f00000`，但在 vivo X23 上该地址落在 `tz_mem` 内！核对 `/proc/iomem` 后改放在完全空闲的 32 位内存 **`0x9b800000`（大小 2 MB）**，指定 `qcom,client-id = <1>` 和 `qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>`。
+3. **解决 Modem DSP 启动 40 秒必崩（`fatal error`）**：Modem DSP 启动后若 40 秒内得不到 QMI `rmtfs` 响应就会主动崩溃重启。安装 Alpine 官方 `rmtfs` 并强制以**纯只读模式 `rmtfs -P -r`** 运行（只读原厂分区，绝不往 `modemst1`/`modemst2`/`fsg`/`fsc` 写任何字节，100% 保护基带安全），Modem 立刻稳定常驻！
+4. **内核 `qcom_pd_mapper` + `tqftpserv` 喂入 `wlanmdsp.mbn`**：加载 Linux 7.4 自带的内核保护域映射模块 `qcom_pd_mapper`（原生已包含 `qcom,sdm670` 的 `mpss_wlan_pd` 映射表），同时运行 `tqftpserv` 响应 Modem 的 TFTP 请求，将 487 块（3.7 MB）`wlanmdsp.mbn` 传给 DSP，QRTR 上立刻出现 `Service 69 (ATH10k WLAN firmware service)`！
+5. **修复 `ath10k_snoc` 报错 `host capability request rejected: 1`**：这是 WCN3990 旧版固件在主线上的经典兼容性问题，在设备树 `wifi@18800000` 节点下补上一行 **`qcom,snoc-host-cap-8bit-quirk;`**，重载 `ath10k_snoc` 后 **`wlan0` 瞬间点亮**，立刻扫到周边 21 个 2.4G/5G 热点！
+
+---
+
+### 坑 8：Alpine 3.25 上运行原生 Docker `29.10.2` 的 Netfilter 与转发坑
+
+- **现象**：Docker 启动报错 `Extension MASQUERADE revision 0 not supported`、随后切到 `nftables` 后端又报 `table ip docker-bridges: No such file or directory` 和 `IPv4 forwarding is disabled`。
+- **根因**：内核缺 `nft_fib` / `nft_fib_ipv4`（用于 `fib daddr type local` 规则）和 `xt_MASQUERADE`，且未开启 `net.ipv4.ip_forward = 1`。
+- **解决方案**：编译并安装 `nft_fib.ko`、`nft_fib_ipv4.ko`、`xt_MASQUERADE.ko`、`xt_addrtype.ko`、`xt_conntrack.ko`、`xt_comment.ko` 写入 `/etc/modules`；`/etc/sysctl.d/99-server.conf` 开启 `net.ipv4.ip_forward = 1`；`/etc/docker/daemon.json` 配置 `"storage-driver": "overlay2"`、`"data-root": "/srv/docker"`、`"firewall-backend": "nftables"`、`"ip6tables": false`，并在 `/etc/conf.d/docker` 加入 `rc_need="localmount modules"`。配置后实测冷重启 Docker 全自动拉起且容器运行正常。
+
+---
+
+### 坑 9：USB 复合设备（CDC-NCM 网卡 + CDC-ACM 串口 `COM` 同时在线）与 BusyBox 软链陷阱
+
+- **需求**：作为无头服务器，仅靠网络 SSH 万一防火墙或网络配崩会失联，必须增加 **USB 串口终端（`/dev/ttyGS0`）** 兜底。
+- **坑点**：
+  1. 早期开启了 `CONFIG_USB_ETH=y` / `CONFIG_USB_G_NCM=y` 单功能传统 Gadget，会抢先占用 `a600000.dwc3` UDC，导致 `configfs` 无法创建复合设备。
+  2. 禁用传统 Gadget 切到 `configfs` 后，因为精简 `initramfs/bin/` 里漏建了 `head` 软链，`UDC=$(ls /sys/class/udc | head -n 1)` 静默返回空串，导致 USB 未绑定任何设备。
+- **解决方案**：
+  1. 关闭 `CONFIG_USB_G_NCM`/`CONFIG_USB_ETH`/`CONFIG_USB_G_SERIAL`，启用 `CONFIG_USB_CONFIGFS_NCM=y` + `CONFIG_USB_CONFIGFS_ACM=y`。
+  2. 在 `initramfs/init` 中改用纯 POSIX Shell 通配符遍历 `/sys/class/udc/*`（零外部命令依赖），并配置标准 **IAD 复合设备类**（`bDeviceClass=0xef`, `bDeviceSubClass=0x02`, `bDeviceProtocol=0x01`），在 `configs/c.1/` 下同时挂载 `ncm.usb0` 和 `acm.ttyGS0`。
+  3. 在 Alpine `/etc/inittab` 添加 `ttyGS0::respawn:/sbin/getty -L 115200 ttyGS0 vt100` 并将 `ttyGS0` 加入 `/etc/securetty`；同时 `initramfs` 救援模式也会在 `/dev/ttyGS0` 和 `172.16.42.1:23` 双通道提供应急 Shell。
+  4. **实测结果**：插上数据线后 Windows 11 无需安装任何第三方驱动，自动同时识别出 **`UsbNcm Host Device`（网卡）** 和 **`USB 串行设备 (COMx)`（串口）**，串口助手 115200 波特率直接显示 `Welcome to Alpine Linux 3.25 / Kernel 7.4.0 on aarch64 (/dev/ttyGS0) / x23-server login:`！
+
+---
+
+## 3. 本目录开源文件说明
+
+```text
+mainline-linux-7.4/
+├── dts/
+│   └── sdm670-vivo-x23.dts                  # 完整主线 Linux 7.4 设备树（含 tz_mem/UFS/USB/WCN3990/MSS PIL/rmtfs/PM660）
+├── patches/
+│   └── 0001-arm64-setup-embed-x23-dtb.patch # arch/arm64/kernel/setup.c 内嵌 DTB + 动态拷贝 ABL /memory 补丁
+├── config/
+│   └── server.fragment                      # 主线 Linux 7.4 无头服务器 + Docker + SDM670 内核配置片段
+├── initramfs/
+│   └── init                                 # BusyBox initramfs：NCM+ACM USB 复合设备 + UFS/CPUFreq 模块加载 + 双救援 Shell
+├── scripts/
+│   └── pack_x23_boot.py                     # 通用打包签名脚本（text_offset=0x80000 + 纯 FLG=0x00 4B对齐 gzip + AVB RSA-2048）
+└── alpine/
+    ├── 10-usb-net.start                     # OpenRC usb0 静态 IP 配置脚本
+    ├── 20-wifi-server.start                 # OpenRC 开机自动拉起充电/只读 rmtfs/tqftpserv/MSS/wlan0/OLED 防烧屏脚本
+    ├── x23-wifi-connect                     # 一键配网脚本（x23-wifi-connect <SSID> <PASS>）
+    ├── docker-daemon.json                   # Docker 29 overlay2 + nftables + /srv/docker 配置
+    ├── 99-server.conf                       # sysctl IPv4 转发与内存调优
+    └── modules                              # 开机自动加载的内核模块列表
+```
+
+---
+
+## 4. 简要复现步骤
+
+> **前提**：已完成本仓库第一部分 BL 解锁，并通过 `fastboot flash avb_custom_key` 刷入你自己的 RSA-2048 公钥及 `flags=1` 签名的 `vbmeta`（参见 [`GSI_FLASHING_TROUBLESHOOTING_zh.md`](./GSI_FLASHING_TROUBLESHOOTING_zh.md)），并完整备份了原厂分区。**严禁触碰 `xbl`/`abl`/`tz`/`keymaster`/`modemst*`/`fsg`/`fsc`/`persist`/`devinfo` 分区，严禁回锁 BL！**
+
+1. **编译主线 Linux 7.4.0 内核与模块**：
+   - 获取官方 Linux 7.4 源码，将 `dts/sdm670-vivo-x23.dts` 放入 `arch/arm64/boot/dts/qcom/`，先编译出 `sdm670-vivo-x23.dtb`。
+   - 应用 `patches/0001-arm64-setup-embed-x23-dtb.patch`（将 `.incbin` 路径指向你编出的 `sdm670-vivo-x23.dtb`）。
+   - 基于 `arm64 defconfig` 合并 `config/server.fragment`（指向你打好的 BusyBox `initramfs.cpio.gz`），交叉编译 `Image` 与 `modules`。
+2. **打包并签名 `boot.img`**：
+   ```bash
+   python3 mainline-linux-7.4/scripts/pack_x23_boot.py \
+       --template stock_or_signed_boot.img \
+       --image build/arch/arm64/boot/Image \
+       --key your_avb_custom_key.pem \
+       --output boot_mainline_linux74.img
+   ```
+3. **构建 Alpine ARM64 根文件系统**：
+   - 使用 `alpine-minirootfs`（aarch64）+ `qemu-aarch64` 安装 `openrc openssh docker docker-cli-compose wpa_supplicant iw iproute2 nftables iptables e2fsprogs e2fsprogs-extra rmtfs tqftpserv qrtr wireless-regdb`。
+   - 运行 `make modules_install` 装入 `7.4.0` 模块，从上游 `linux-firmware` 放入 `ath10k/WCN3990/hw1.0/{board-2.bin,firmware-5.bin}`，放入 `alpine/` 下的启动脚本，并创建标记文件 `/etc/x23-linux-root`。
+   - 制作 ext4 并用 `img2simg` 转为稀疏镜像 `system.sparse.img`。
+4. **刷入与启动**：
+   ```bash
+   fastboot flash boot boot_mainline_linux74.img
+   fastboot -S 256M flash system system.sparse.img
+   fastboot reboot bootloader
+   fastboot continue
+   ```
+5. **首次连接与收尾**：
+   - Windows 11 自动识别 USB NCM 网卡（将电脑端配为 `172.16.42.2/24` 后 `ssh root@172.16.42.1`）及 USB 串口 `COMx`（115200 8N1 直接应急登录）。
+   - 登录后从只读挂载的 `/dev/sde4`（`modem`）复制 `mba.mbn`、`modem.mdt`、`modem.b*`、`modem*.jsn`、`wlanmdsp.mbn` 到 `/lib/firmware/`。
+   - 执行 `resize2fs /dev/sda7` 扩满 4.9 GB 根分区，将 `/dev/sda16`（`userdata`）格式化为 `ext4` 挂载到 `/srv` 并写入 `/etc/fstab`。
+   - 执行 `x23-wifi-connect "你的WiFi" "密码"` 连上无线网，即可拔掉 USB 线独立运行！
