@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+*.o
+runs/
+temp_root/tools/platform-tools/
+bl_unlock/platform-tools/
+.vs/
+.idea/
+.DS_Store

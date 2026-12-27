@@ -1,0 +1,122 @@
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe devices -l
+[rc=0]
+List of devices attached
+
+REDACTED_SERIAL               device product:PD1809 model:V1809A device:PD1809 transport_id:2
+
+
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe -s REDACTED_SERIAL shell getprop sys.boot_completed; getprop ro.boot.flash.locked; getprop ro.boot.vbmeta.device_state; getprop ro.boot.verifiedbootstate; getprop ro.secure; settings get global adb_enabled; getprop persist.sys.usb.config
+[rc=0]
+1
+
+0
+
+unlocked
+
+orange
+
+1
+
+1
+
+adb
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe -s REDACTED_SERIAL reboot
+[rc=0]
+
+After normal adb reboot -> Android boot_completed = True
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe -s REDACTED_SERIAL shell getprop sys.boot_completed; getprop ro.boot.flash.locked; getprop ro.boot.vbmeta.device_state; getprop ro.boot.verifiedbootstate; getprop ro.secure; settings get global adb_enabled; getprop persist.sys.usb.config
+[rc=0]
+1
+
+0
+
+unlocked
+
+orange
+
+1
+
+1
+
+adb
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe devices
+[rc=0]
+List of devices attached
+
+REDACTED_SERIAL	device
+
+
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe -s REDACTED_SERIAL reboot bootloader
+[rc=0]
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\fastboot.exe -s REDACTED_SERIAL getvar unlocked
+[rc=0]
+[stderr] unlocked: yes
+
+Finished. Total time: 0.001s
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\fastboot.exe -s REDACTED_SERIAL oem device-info
+[rc=0]
+[stderr] (bootloader) Verity mode: true
+
+(bootloader) Device unlocked: true
+
+(bootloader) Device critical unlocked: true
+
+(bootloader) Charger screen enabled: true
+
+OKAY [  0.001s]
+
+Finished. Total time: 0.001s
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\fastboot.exe -s REDACTED_SERIAL getvar secure
+[rc=0]
+[stderr] secure: yes
+
+Finished. Total time: 0.001s
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\fastboot.exe -s REDACTED_SERIAL reboot
+[rc=0]
+[stderr] Rebooting                                          OKAY [  0.000s]
+
+Finished. Total time: 0.000s
+
+
+Final Android boot_completed after fastboot reboot = True
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe devices -l
+[rc=0]
+List of devices attached
+
+REDACTED_SERIAL               device product:PD1809 model:V1809A device:PD1809 transport_id:4
+
+
+
+
+$ <YOUR_TOOLKIT_DIR>\tools\platform-tools\adb.exe -s REDACTED_SERIAL shell getprop sys.boot_completed; getprop ro.boot.flash.locked; getprop ro.boot.vbmeta.device_state; getprop ro.boot.verifiedbootstate; getprop ro.secure; settings get global adb_enabled; getprop persist.sys.usb.config
+[rc=0]
+1
+
+0
+
+unlocked
+
+orange
+
+1
+
+1
+
+adb
+
+
