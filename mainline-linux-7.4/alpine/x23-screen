@@ -1,17 +1,31 @@
 #!/usr/bin/env python3
 """
-vivo X23 (PD1809) True Hardware AMOLED Screen Power-Off Controller.
-Controls TLMM GPIO 8 (Samsung SOFEG04 panel hardware RESET pin) via /dev/gpiochip2.
-- 'off'  : drives GPIO 8 LOW (puts AMOLED driver IC into hardware reset -> 0 mW, pitch black)
-- 'status': reads current GPIO 8 state from /sys/kernel/debug/gpio
+vivo X23 (PD1809) Mainline DRM AMOLED Screen Controller (Samsung SOFEG04).
+Uses mainline msm DRM + panel-vivo-pd1809-sofeg04:
+  - on [10..1023] : powers up vddio (1.8V) + vci (3.1V), runs SOFEG04 MIPI-DSI init,
+                    sets 10-bit DCS 0x51 brightness, and renders live status on /dev/tty1.
+  - off           : sends Samsung Display Off (0x28) + Sleep In (0x10), asserts TLMM GPIO 8
+                    hardware reset LOW, and disables vddio + vci regulators -> 0 mW off.
+  - toggle        : switches ON <-> OFF based on live DRM DPMS state.
+  - brightness N  : sets and persists AMOLED brightness (10..1023).
+  - status        : prints live DRM DPMS, brightness, and panel power rail status.
+Falls back to direct TLMM GPIO 8 hardware reset if DRM is not loaded.
 """
 import ctypes
 import fcntl
+import glob
 import os
+import subprocess
 import sys
 import time
 
-# Linux uapi/linux/gpio.h v2 structs (aarch64)
+DRM_DPMS = "/sys/class/drm/card0-DSI-1/dpms"
+FB_BLANK = "/sys/class/graphics/fb0/blank"
+BL_DIR = "/sys/class/backlight/ae94000.dsi.0"
+BRIGHTNESS_FILE = "/var/lib/x23-screen-brightness"
+DEFAULT_BRIGHTNESS = 360
+
+# Fallback GPIO v2 ioctl definitions (only used when DRM is absent)
 GPIO_V2_LINES_MAX = 64
 GPIO_V2_LINE_ATTRS_MAX = 10
 GPIO_V2_LINE_FLAG_OUTPUT = 1 << 3
@@ -45,45 +59,96 @@ class gpio_v2_line_request(ctypes.Structure):
 class gpio_v2_line_values(ctypes.Structure):
     _fields_ = [("bits", ctypes.c_uint64), ("mask", ctypes.c_uint64)]
 
-# _IOWR(0xB4, 0x07, struct gpio_v2_line_request)
 def _IOWR(t, nr, sz):
     return (3 << 30) | (sz << 16) | (t << 8) | nr
 
 GPIO_V2_GET_LINE_IOCTL = _IOWR(0xB4, 0x07, ctypes.sizeof(gpio_v2_line_request))
 GPIO_V2_LINE_SET_VALUES_IOCTL = _IOWR(0xB4, 0x0F, ctypes.sizeof(gpio_v2_line_values))
 
-def find_tlmm_chip():
-    for i in range(8):
-        p = f"/sys/bus/gpio/devices/gpiochip{i}/of_node/compatible"
-        try:
-            if "pinctrl" in open(p).read():
-                return f"/dev/gpiochip{i}"
-        except Exception:
-            pass
-    return "/dev/gpiochip2"
+def has_drm():
+    return os.path.exists(DRM_DPMS) and os.path.exists(FB_BLANK)
 
-def show_status():
-    os.system("mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug 2>/dev/null || true")
-    in_tlmm = False
-    for line in open("/sys/kernel/debug/gpio"):
-        if "3400000.pinctrl" in line:
-            in_tlmm = True
-        elif in_tlmm and "gpio8 " in line:
-            st = "OFF (Hardware Reset)" if "out low" in line else "ON (Active)"
-            print(f"AMOLED Screen: {st}  [{line.strip()}]")
-            return
-
-def screen_off(hold=False):
-    # Blank fb0 too
+def read_file(path, default=""):
     try:
-        with open("/dev/fb0", "wb") as fb:
-            fb.write(b"\x00" * (1080 * 2340 * 4))
+        return open(path).read().strip()
+    except Exception:
+        return default
+
+def write_file(path, text):
+    with open(path, "w") as f:
+        f.write(str(text))
+
+def get_saved_brightness():
+    try:
+        val = int(read_file(BRIGHTNESS_FILE, str(DEFAULT_BRIGHTNESS)))
+        return max(10, min(1023, val))
+    except Exception:
+        return DEFAULT_BRIGHTNESS
+
+def save_brightness(val):
+    val = max(10, min(1023, int(val)))
+    os.makedirs(os.path.dirname(BRIGHTNESS_FILE), exist_ok=True)
+    write_file(BRIGHTNESS_FILE, f"{val}\n")
+    return val
+
+def is_screen_on():
+    if has_drm():
+        return read_file(DRM_DPMS, "Off").lower() == "on"
+    return False
+
+def render_tty1():
+    """Print live server dashboard onto /dev/tty1 for immediate readability on wake."""
+    if not os.path.exists("/dev/tty1"):
+        return
+    try:
+        st = subprocess.check_output(["/usr/local/bin/x23-status"], text=True, timeout=3)
+    except Exception:
+        st = "vivo X23 Mainline Linux 7.4 Server\n"
+    try:
+        with open("/dev/tty1", "w") as tty:
+            # Clear screen, disable fbcon idle blanking, pad top away from camera notch
+            tty.write("\033[9;0]\033[2J\033[H\n\n\n")
+            tty.write(st)
+            tty.write("\n  [Power key] Short press: Toggle Screen ON/OFF (auto-off 180s)\n")
+            tty.write("  [Power key] Hold 4-7s  : Safe sync & reboot\n")
+            tty.flush()
     except Exception:
         pass
-    chip_path = find_tlmm_chip()
+
+def set_brightness(val):
+    val = save_brightness(val)
+    bl_path = os.path.join(BL_DIR, "brightness")
+    if os.path.exists(bl_path):
+        write_file(bl_path, f"{val}\n")
+        actual = read_file(os.path.join(BL_DIR, "actual_brightness"), "?")
+        print(f"AMOLED brightness set to {val}/1023 (panel actual={actual})")
+    else:
+        print(f"Saved default brightness {val}/1023 (DRM backlight not active)")
+
+def screen_on(brightness=None):
+    if not has_drm():
+        print("DRM panel driver not loaded; cannot wake screen.", file=sys.stderr)
+        sys.exit(1)
+    br = save_brightness(brightness) if brightness is not None else get_saved_brightness()
+    write_file(FB_BLANK, "0\n")
+    time.sleep(0.08)
+    bl_path = os.path.join(BL_DIR, "brightness")
+    if os.path.exists(bl_path):
+        write_file(bl_path, f"{br}\n")
+    render_tty1()
+    actual = read_file(os.path.join(BL_DIR, "actual_brightness"), "?")
+    print(f"AMOLED Screen: ON (dpms=On, brightness={br}/1023, actual={actual})")
+
+def screen_off_gpio_fallback():
+    chip_path = "/dev/gpiochip2"
+    for i in range(8):
+        p = f"/sys/bus/gpio/devices/gpiochip{i}/of_node/compatible"
+        if "pinctrl" in read_file(p):
+            chip_path = f"/dev/gpiochip{i}"
+            break
     chip_fd = os.open(chip_path, os.O_RDWR)
     req = gpio_v2_line_request()
-    req.offsets[0] = 8  # TLMM GPIO 8 = mdss_dsi_pd1809_sofeg04 RESET
+    req.offsets[0] = 8
     req.consumer = b"x23-screen-off"
     req.num_lines = 1
     req.config.flags = GPIO_V2_LINE_FLAG_OUTPUT | GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN
@@ -91,19 +156,43 @@ def screen_off(hold=False):
     val = gpio_v2_line_values(bits=0, mask=1)
     fcntl.ioctl(req.fd, GPIO_V2_LINE_SET_VALUES_IOCTL, val)
     os.close(chip_fd)
-    print(f"AMOLED panel RESET (GPIO 8 on {chip_path}) driven LOW -> screen physically OFF.")
-    if hold:
-        while True:
-            time.sleep(3600)
+    os.close(req.fd)
+    print(f"AMOLED Screen: OFF (GPIO 8 fallback on {chip_path})")
+
+def screen_off():
+    if has_drm():
+        write_file(FB_BLANK, "4\n")
+        print("AMOLED Screen: OFF (dpms=Off, vddio/vci powered down -> 0 mW)")
     else:
-        os.close(req.fd)
+        screen_off_gpio_fallback()
+
+def show_status():
+    if has_drm():
+        dpms = read_file(DRM_DPMS, "Unknown")
+        br = read_file(os.path.join(BL_DIR, "brightness"), "?")
+        act = read_file(os.path.join(BL_DIR, "actual_brightness"), "?")
+        if dpms.lower() == "on":
+            print(f"AMOLED Screen: ON (DRM SOFEG04, brightness={act}/{br} of 1023)")
+        else:
+            print("AMOLED Screen: OFF (DRM DPMS Off, vddio/vci 0 mW)")
+    else:
+        print("AMOLED Screen: OFF (DRM not loaded)")
 
 if __name__ == "__main__":
     arg = sys.argv[1] if len(sys.argv) > 1 else "status"
-    if arg == "off":
-        screen_off(hold=("--hold" in sys.argv))
+    if arg == "on":
+        screen_on(int(sys.argv[2]) if len(sys.argv) > 2 else None)
+    elif arg == "off":
+        screen_off()
+    elif arg == "toggle":
+        if is_screen_on():
+            screen_off()
+        else:
+            screen_on()
+    elif arg == "brightness" and len(sys.argv) > 2:
+        set_brightness(int(sys.argv[2]))
     elif arg == "status":
         show_status()
     else:
-        print("Usage: x23-screen [off|status]")
+        print("Usage: x23-screen [on [10..1023] | off | toggle | brightness <10..1023> | status]")
         sys.exit(1)

@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """
 vivo X23 Power Key Daemon (/dev/input/event0 -> pm8941_pwrkey)
-- Short press (< 2.5s): physically power off AMOLED panel (x23-screen off)
+- Short press (< 2.5s): toggle AMOLED screen ON <-> OFF (via DRM SOFEG04 driver)
+  * When woken ON, starts a 180s OLED burn-in auto-sleep timer (cancelled on manual OFF).
 - Medium hold (4.0s .. 7.5s, released before PMIC 8s hard-reset): graceful sync & reboot
 """
 import os
 import struct
 import subprocess
+import threading
 import time
 
 EV_KEY = 0x01
 KEY_POWER = 116
-# struct input_event on aarch64: tv_sec(q), tv_usec(q), type(H), code(H), value(i) = 24 bytes
+AUTO_OFF_SECONDS = 180
 FMT = "qqHHi"
 SZ = struct.calcsize(FMT)
+
+_timer_lock = threading.Lock()
+_auto_off_timer = None
 
 def find_pwrkey_dev():
     for i in range(6):
@@ -32,9 +37,46 @@ def log_kmsg(msg):
     except Exception:
         pass
 
+def is_screen_on():
+    try:
+        return open("/sys/class/drm/card0-DSI-1/dpms").read().strip().lower() == "on"
+    except Exception:
+        return False
+
+def cancel_auto_off():
+    global _auto_off_timer
+    with _timer_lock:
+        if _auto_off_timer is not None:
+            _auto_off_timer.cancel()
+            _auto_off_timer = None
+
+def schedule_auto_off():
+    global _auto_off_timer
+    def _do_off():
+        if is_screen_on():
+            log_kmsg(f"OLED auto-off after {AUTO_OFF_SECONDS}s idle")
+            subprocess.run(["/usr/local/bin/x23-screen", "off"], check=False)
+    with _timer_lock:
+        if _auto_off_timer is not None:
+            _auto_off_timer.cancel()
+        _auto_off_timer = threading.Timer(AUTO_OFF_SECONDS, _do_off)
+        _auto_off_timer.daemon = True
+        _auto_off_timer.start()
+
+def handle_short_press(dur):
+    was_on = is_screen_on()
+    if was_on:
+        cancel_auto_off()
+        log_kmsg(f"short press ({dur:.2f}s) -> screen OFF")
+        subprocess.run(["/usr/local/bin/x23-screen", "off"], check=False)
+    else:
+        log_kmsg(f"short press ({dur:.2f}s) -> screen ON (auto-off {AUTO_OFF_SECONDS}s)")
+        subprocess.run(["/usr/local/bin/x23-screen", "on"], check=False)
+        schedule_auto_off()
+
 def main():
     dev = find_pwrkey_dev()
-    log_kmsg(f"listening on {dev}")
+    log_kmsg(f"listening on {dev} (short press=toggle screen, 4-7.5s=reboot)")
     press_ts = None
     with open(dev, "rb", buffering=0) as f:
         while True:
@@ -50,9 +92,9 @@ def main():
                     dur = time.monotonic() - press_ts
                     press_ts = None
                     if dur < 2.5:
-                        log_kmsg(f"short press ({dur:.2f}s) -> AMOLED screen off")
-                        subprocess.run(["/usr/local/bin/x23-screen", "off"], check=False)
+                        handle_short_press(dur)
                     elif 4.0 <= dur <= 7.5:
+                        cancel_auto_off()
                         log_kmsg(f"medium hold ({dur:.2f}s) -> graceful reboot")
                         subprocess.run(["sync"], check=False)
                         subprocess.run(["reboot"], check=False)

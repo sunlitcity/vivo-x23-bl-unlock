@@ -150,7 +150,7 @@ vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多
 
 ## 第四部分：裸机原生主线 Linux 7.4.0 服务器移植（脱离 Android / 非 chroot）
 
-已将 vivo X23（`PD1809`，SDM670 / 8 GB RAM / 128 GB UFS 2.1）成功移植为**裸机原生主线 Linux `7.4.0` + Alpine Linux `3.25.1`（aarch64）高性能无头服务器**，实机完整点亮 **8 核硬件变频、7.4 GB 内存（开机仅占 ~110 MB）、114 GB UFS 2.1（`/` 4.9 GB + `/srv` 109 GB，写速 144 MB/s）、原生 Docker `29.10.2`（`overlay2` + `cgroups v2` + `nftables`）、WCN3990 双频 Wi-Fi（`wlan0`）、PM660 充电管理、AMOLED 纯黑防烧屏，以及 Windows 11 免驱 USB 复合双通道（CDC-NCM 网卡 + CDC-ACM 应急串口 `ttyGS0` 同时在线）**。
+已将 vivo X23（`PD1809`，SDM670 / 8 GB RAM / 128 GB UFS 2.1）成功移植为**裸机原生主线 Linux `7.4.0` + Alpine Linux `3.25.1`（aarch64）高性能无头服务器**，实机完整点亮 **8 核硬件变频、7.4 GB 内存（开机仅占 ~110 MB）、114 GB UFS 2.1（`/` 4.9 GB + `/srv` 109 GB，写速 144 MB/s）、原生 Docker `29.10.2`（`overlay2` + `cgroups v2` + `nftables`）、WCN3990 双频 Wi-Fi（2.4 GHz + 5 GHz 80 MHz `wlan0`）、PM660 硬件充电直通（旁路供电防鼓包）、三星 `SOFEG04` 主线 DRM/MIPI-DSI 面板驱动（电源键短按真亮灭屏 + 0 mW 断电 + 180s 防烧屏），以及 Windows 11 免驱 USB 复合双通道（CDC-NCM 网卡 + CDC-ACM 应急串口 `ttyGS0` 同时在线）**。
 
 👉 完整设备树、内核补丁、打包脚本与 9 大核心踩坑排障实录见：
 - **[《vivo X23（PD1809 / V1809A）裸机原生主线 Linux 7.4.0 服务器移植与踩坑实录》](docs/MAINLINE_LINUX_74_PORTING_zh.md)**
@@ -164,6 +164,7 @@ vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多
 5. **128 GB UFS 与 8 核变频鸡生蛋死锁**：将 `phy-qcom-qmp-ufs.ko` 和 `icc-osm-l3.ko` 放进 initramfs 加载，瞬间识别全部 UFS 分区与双簇调频。
 6. **WCN3990 双频 Wi-Fi 5 级打通**：补齐 `mss_pil`/`smp2p`/`aoss_qmp`/`pdc_reset`/`apss_shared` 节点，避开 TZ 冲突将 `rmtfs_mem` 放在空闲内存 `0x9b800000`，以**只读模式 `rmtfs -P -r`** 消除 40 秒 Modem DSP 崩溃，由内核 `qcom_pd_mapper` + `tqftpserv` 喂入 `wlanmdsp.mbn`，并在设备树加入 **`qcom,snoc-host-cap-8bit-quirk;`** 解决 `host capability request rejected: 1`。
 7. **原生 Docker 29 与 USB 应急串口**：补齐 `nft_fib_ipv4`/`xt_MASQUERADE` 模块并开启 `net.ipv4.ip_forward=1`；使用 USB ConfigFS IAD 复合设备（`ncm.usb0` + `acm.ttyGS0`）实现网卡 SSH 与 `COM` 串口同时免驱在线，防止网络配崩失联。
+8. **5 GHz Wi-Fi 射频供电轨与三星 SOFEG04 主线 DRM 亮灭屏**：将 `vreg_bob` / `vreg_l19a_3p3` / `vreg_l6a_1p3` 锁定至原厂工作电压（`3.52V` / `3.312V` / `1.304V`）并加载原厂 `bdwlan.bin`，9 ms 一次认证通过 5 GHz 80 MHz；移植主线 `panel-vivo-pd1809-sofeg04` + `CONFIG_DRM_MSM=m`，实现电源键短按真亮灭屏（亮屏显示 `tty1` 实时状态、灭屏彻底切断 `vddio/vci` 至 0 mW）。
 
 ---
 
@@ -209,5 +210,6 @@ vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多
 
 The BL unlock exploits three memory vulnerabilities inside the stock `keymaster64` TA (RSA import `0x10b` OOB write, EC `0x111` sequential OOB write, HMAC `0x112` stack over-read) to obtain live `base`, arbitrary read/write, patch 5 GOT entries in RAM (`qsee_is_sw_fuse_blown` + 4 shared-buffer wrappers → `mov x0, xzr; ret`), and invoke native `0x202`/`0x203` RPMB DeviceInfo commands to set only `+0xd`/`+0xe` to `1` (verified by fresh readback + auto-rollback, zero hardware fuses blown, no partition flashing).
 
-Usage: see Part 1 (`bl_unlock/run_vkm_tool.py`), Part 2 (`temp_root/restore-full-root.ps1`), and Part 3 (`docs/GSI_FLASHING_TROUBLESHOOTING_zh.md`, covering verified LineageOS 18.1 GSI booting fixes: `avb_custom_key` + `flags=1` `vbmeta`, 5-instruction kernel `4.9.112-perf+` PID-1 kill-hook patch, Keymaster 3.0 `boot.img` `os_version` header alignment, F2FS `userdata` & `fstab.qcom` no-FDE) above. **Warning**: unlocking invalidates `/data` encryption keys (factory reset required on next Android boot). Never relock BL with non-stock images. Also includes Part 4 (docs/MAINLINE_LINUX_74_PORTING_zh.md & mainline-linux-7.4/): a verified bare-metal **Mainline Linux 7.4.0 + Alpine 3.25 headless server** port (8-core CPUFreq, 7.4 GB RAM, 114 GB UFS 2.1, native Docker 29 with overlay2/cgroups v2/nftables, WCN3990 dual-band Wi-Fi via mss_pil + read-only mtfs + 	qftpserv + qcom,snoc-host-cap-8bit-quirk, PM660 charging, and USB ConfigFS composite CDC-NCM Ethernet + CDC-ACM 	tyGS0 serial console). Use only on devices you own.
+Usage: see Part 1 (`bl_unlock/run_vkm_tool.py`), Part 2 (`temp_root/restore-full-root.ps1`), and Part 3 (`docs/GSI_FLASHING_TROUBLESHOOTING_zh.md`, covering verified LineageOS 18.1 GSI booting fixes: `avb_custom_key` + `flags=1` `vbmeta`, 5-instruction kernel `4.9.112-perf+` PID-1 kill-hook patch, Keymaster 3.0 `boot.img` `os_version` header alignment, F2FS `userdata` & `fstab.qcom` no-FDE) above. **Warning**: unlocking invalidates `/data` encryption keys (factory reset required on next Android boot). Never relock BL with non-stock images. Also includes Part 4 (docs/MAINLINE_LINUX_74_PORTING_zh.md & mainline-linux-7.4/): a verified bare-metal **Mainline Linux 7.4.0 + Alpine 3.25 headless server** port (8-core CPUFreq, 7.4 GB RAM, 114 GB UFS 2.1, native Docker 29 with overlay2/cgroups v2/nftables, WCN3990 dual-band Wi-Fi via mss_pil + read-only 
+mtfs + 	qftpserv + qcom,snoc-host-cap-8bit-quirk, PM660 charging, and USB ConfigFS composite CDC-NCM Ethernet + CDC-ACM 	tyGS0 serial console). Use only on devices you own.
 

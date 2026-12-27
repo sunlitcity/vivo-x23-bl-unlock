@@ -202,3 +202,35 @@ mainline-linux-7.4/
 3. **只读 `rtc0` 断网时钟兜底**：启用 OpenRC `swclock` 服务 + 每小时定时同步阿里云 NTP 并刷新时间戳，断网冷重启也不再回到 1970 年。
 4. **长跑日志防爆盘与 UFS TRIM**：`rmtfs`/`tqftpserv` 静默输出，每日自动截断超过 5 MB 的 `docker.log`/`wpa.log`，每周对 `/` 和 `/srv` 执行 `fstrim` 保持 UFS 2.1 持久写速。
 5. **一站式健康总览面板**：安装 [`x23-status`](../mainline-linux-7.4/alpine/x23-status) 并在 SSH / 串口登录时自动展示内核、CPU 频率、温控、内存/ZRAM、UFS 存储、直通供电状态、熄屏状态、双网卡与 Docker 运行概况。
+
+---
+
+## 6. 实机闭环修复：5 GHz Wi-Fi 满速连接与三星 SOFEG04 主线 DRM 亮灭屏驱动
+
+在 7×24 服务器实机使用中，针对 **5 GHz Wi-Fi 认证超时** 和 **物理熄屏后电源键无法重新点亮屏幕** 两个核心痛点，定位到硬件级根因并完成了主线驱动移植与冷重启闭环验证：
+
+### 6.1 WCN3990 5 GHz Wi-Fi 认证超时根因与硬件供电修复
+
+- **故障现象**：2.4 GHz（2×2 MIMO 144.4 Mbps）工作正常，5 GHz 能扫描到 5180 MHz 信道且接收信号正常，但发 `send auth (try 1/3..3/3)` 每隔仅 10 ms 即无 ACK 超时失败。
+- **硬件根因**：
+  1. **5 GHz 射频功放（PA）严重欠压**：原厂安卓 `icnss` 驱动会主动调用 `regulator_set_voltage()` 将 `vdd-3.3-ch0`（`pm660_l19`）拉至 `3.312 V`、`vdd-1.3-rfa`（`pm660_l6`）拉至 `1.304 V`，且上游 Boost-Bypass 电源轨 `pm660l_bob` 原厂范围为 `3.312 V – 3.800 V`。而主线 `ath10k_snoc` 仅调用 `regulator_bulk_enable()` 并不主动调压，导致设备树下限配置使 `vreg_l19a_3p3` 长期停留在 **`3.000 V`**（欠压 312 mV）、`vreg_bob` 停留在 **`3.296 V`**（无 LDO 压差余量）、`vreg_l6a_1p3` 停留在 **`1.248 V`**。2.4 GHz 勉强可发包，但 5 GHz PA 无法正常发射。
+  2. **校准文件优先级**：`/lib/firmware/ath10k/WCN3990/hw1.0/` 同时存在通用 `board-2.bin` 与原厂 `board.bin`（取自 `/dev/sde4` `modem` 分区 `image/bdwlan.bin`）时，`ath10k` 优先加载通用 `board-2.bin`。移除通用 `board-2.bin` 后可确保加载 vivo X23 原厂射频校准文件 `board.bin`。
+- **修复方案**：
+  - 在 [`sdm670-vivo-x23.dts`](../mainline-linux-7.4/dts/sdm670-vivo-x23.dts) 中锁定射频供电轨至原厂工作电压：
+    - `vreg_bob`: `3504000 – 3800000 uV`（实测稳压 `3.520 V`，为 `ldo19` 提供充足压差余量）
+    - `vreg_l19a_3p3`: `3312000 – 3312000 uV`（`3.312 V`）
+    - `vreg_l6a_1p3`: `1304000 – 1304000 uV`（`1.304 V`）
+  - 仅保留原厂 `bdwlan.bin` 作为 `/lib/firmware/ath10k/WCN3990/hw1.0/board.bin`。
+- **实机验证**：冷重启后 20 秒内自动连上 5 GHz 80 MHz 频段（`5180 MHz`，`try 1/3` 仅 **9 ms 一次认证通过**，信号由 `-69 dBm` 提升至 `-60 dBm`，协商速率 `VHT-MCS 9 80MHz 390 Mbps`，公网 ping ~20 ms，无线 SSH 稳定流畅）。
+
+### 6.2 三星 SOFEG04 主线 DRM/MIPI-DSI 面板驱动移植与电源键真亮灭屏
+
+- **问题原因**：仅靠 `TLMM GPIO 8` 拉低复位虽然能实现 0 mW 物理熄屏，但没有主线 DRM/MIPI-DSI 驱动就无法在复位后重新下发三星面板初始化序列，因此按电源键无法再次点亮屏幕。
+- **主线驱动移植**：
+  - 从原厂 `dtbo`（`qcom,mdss_dsi_pd1809_sofeg04_1080p_cmd` / `qcom,dsi-display@25`）完整解析出三星 `SOFEG04`（1080×2340@60Hz、4-lane Command Mode、10-bit 大端 DCS `0x51` 背光 `0..1023`）的 443 字节开机初始化序列、114 字节关屏休眠序列、`TLMM GPIO 8` 复位时序、`TLMM GPIO 10` `mdp_vsync` TE 引脚及两路独立电源轨（`vddio = pm660_l11 1.800 V`、`vci = pm660l_l6 3.104 V`）。
+  - 编写主线 DRM 面板驱动 [`panel-vivo-pd1809-sofeg04.c`](../mainline-linux-7.4/drivers/panel-vivo-pd1809-sofeg04.c)，并以模块形式启用 `CONFIG_DRM_MSM=m`（仅编译 DPU + DSI + 10nm PHY，见 [`x23_drm.fragment`](../mainline-linux-7.4/config/x23_drm.fragment)），保持内核启动零风险。
+  - 在 `sofeg04_disable()` / `sofeg04_unprepare()` 中完整执行三星 `0x28` Display Off + `0x10` Sleep In → 拉低 `TLMM GPIO 8` → **彻底关断 `vddio (1.8V)` 和 `vci (3.1V)` 两路稳压器实现 0 mW 硬件断电**；唤醒时自动重新上电、执行硬件复位脉冲、发送 MIPI-DSI 初始化并恢复背光。
+- **用户态联动**：
+  - [`x23-screen`](../mainline-linux-7.4/alpine/x23-screen) 升级支持 `on [10..1023] | off | toggle | brightness <10..1023> | status`：亮屏时通过 `/sys/class/graphics/fb0/blank` 解除消隐、写入背光并自动在 `/dev/tty1` 渲染实时服务器仪表盘；灭屏写入 `4`（`FB_BLANK_POWERDOWN`）彻底断电至 0 mW。
+  - [`x23-pwrkeyd`](../mainline-linux-7.4/alpine/x23-pwrkeyd) 升级为**短按（`< 2.5s`）真·亮灭屏切换**（亮屏后自带 **180 秒 OLED 防烧屏自动息屏保护**，手动再次短按立即熄屏），**长按（`4.0–7.5s`）安全 `sync && reboot`**。
+- **实机验证**：冷重启自动加载 `dispcc-sdm845` / `panel-vivo-pd1809-sofeg04` / `msm`，`fb0` 自动接管为 `msm-kmsdrmfb`（`1080x2340`），开机自动息屏待机；多次执行 `x23-screen toggle` 验证关屏时 `ldo11` / `ldo6` 双轨 `disabled`，亮屏时双轨恢复且从三星面板 IC 硬件回读 `actual_brightness = 360/1023` 完全一致。

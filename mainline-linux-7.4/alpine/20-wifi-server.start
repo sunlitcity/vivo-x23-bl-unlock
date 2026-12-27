@@ -1,9 +1,8 @@
 #!/bin/sh
 # vivo X23 Bare-Metal Headless Linux 7.4 Server Auto-Bringup:
 #   1. PM660 charging + Hardware Passthrough anti-swelling guard
-#   2. Power key daemon (short press = AMOLED off, 4-7s hold = graceful reboot)
-#   3. Auto physical AMOLED off (TLMM GPIO 8 LOW) after boot
-#   4. Qualcomm WCN3990 dual-band Wi-Fi (wlan0) + auto-reconnect
+#   2. Mainline DRM/MIPI-DSI Samsung SOFEG04 panel driver + auto-sleep + Power key toggle
+#   3. Qualcomm WCN3990 dual-band (2.4 GHz + 5 GHz) Wi-Fi (wlan0) + auto-reconnect
 (
     # 1. Charging telemetry & PM660 hardware passthrough controller
     modprobe qcom-spmi-rradc 2>/dev/null || true
@@ -13,7 +12,13 @@
     pgrep -f x23-battery-guard >/dev/null || /usr/local/bin/x23-battery-guard >/dev/null 2>&1 &
     pgrep -f x23-pwrkeyd >/dev/null || /usr/local/bin/x23-pwrkeyd >/dev/null 2>&1 &
 
-    # 2. Load Qualcomm IPC/Reset/RMTFS/PD-Mapper/MSS/Wi-Fi stack
+    # 2. Load Mainline DRM/MIPI-DSI display stack (Samsung SOFEG04 AMOLED)
+    modprobe dispcc-sdm845 2>/dev/null || true
+    modprobe backlight 2>/dev/null || true
+    modprobe panel-vivo-pd1809-sofeg04 2>/dev/null || true
+    modprobe msm 2>/dev/null || true
+
+    # 3. Load Qualcomm IPC/Reset/RMTFS/PD-Mapper/MSS/Wi-Fi stack
     for ko in \
         /lib/modules/$(uname -r)/extra/rmtfs_mem.ko \
         /lib/modules/$(uname -r)/extra/qcom-apcs-ipc-mailbox.ko \
@@ -30,22 +35,26 @@
     modprobe qcom_q6v5_mss 2>/dev/null || true
     modprobe ath10k_snoc 2>/dev/null || true
 
-    # 3. Start read-only RMTFS (NEVER writes to modemst1/2) + TFTP firmware server
+    # 4. Start read-only RMTFS (NEVER writes to modemst1/2) + TFTP firmware server
     pgrep -x rmtfs >/dev/null || rmtfs -P -r >/dev/null 2>&1 &
     pgrep -x tqftpserv >/dev/null || tqftpserv >/dev/null 2>&1 &
     sleep 2
 
-    # 4. Boot Modem/WLAN Hexagon DSP
+    # 5. Boot Modem/WLAN Hexagon DSP
     if [ -w /sys/class/remoteproc/remoteproc0/state ]; then
         STATE=$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)
         [ "$STATE" = "offline" ] && echo start > /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true
     fi
 
-    # 5. Physically power off AMOLED panel (TLMM GPIO 8 LOW -> 0 mW, zero burn-in!)
-    sleep 3
+    # 6. Wait briefly for DRM connector, then put AMOLED into 0 mW DPMS Off standby
+    #    (short-pressing Power key wakes screen ON with live status dashboard anytime!)
+    for i in $(seq 1 10); do
+        [ -e /sys/class/drm/card0-DSI-1/dpms ] && break
+        sleep 1
+    done
     /usr/local/bin/x23-screen off >/dev/null 2>&1 || true
 
-    # 6. Wait up to 20s for wlan0, assign stable MAC, auto-connect Wi-Fi if configured
+    # 7. Wait up to 20s for wlan0, assign stable MAC, set CN regdomain, auto-connect Wi-Fi
     for i in $(seq 1 20); do
         [ -d /sys/class/net/wlan0 ] && break
         sleep 1
@@ -54,6 +63,7 @@
         ip link set wlan0 down 2>/dev/null || true
         ip link set dev wlan0 address 02:18:09:23:aa:01 2>/dev/null || true
         ip link set wlan0 up 2>/dev/null || true
+        iw reg set CN 2>/dev/null || true
         if [ -s /etc/wpa_supplicant/wpa_supplicant.conf ]; then
             wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf >/var/log/wpa.log 2>&1
             udhcpc -b -i wlan0 -x hostname:x23-server >/var/log/udhcpc-wlan0.log 2>&1 &

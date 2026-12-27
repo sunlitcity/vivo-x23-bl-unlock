@@ -211,7 +211,7 @@
 		};
 
 		vreg_l6a_1p3: ldo6 {
-			regulator-min-microvolt = <1248000>;
+			regulator-min-microvolt = <1304000>;
 			regulator-max-microvolt = <1304000>;
 			regulator-enable-ramp-delay = <250>;
 		};
@@ -284,7 +284,7 @@
 		};
 
 		vreg_l19a_3p3: ldo19 {
-			regulator-min-microvolt = <3000000>;
+			regulator-min-microvolt = <3312000>;
 			regulator-max-microvolt = <3312000>;
 			regulator-enable-ramp-delay = <250>;
 		};
@@ -336,8 +336,8 @@
 		};
 
 		vreg_l6b_3p3: ldo6 {
-			regulator-min-microvolt = <3008000>;
-			regulator-max-microvolt = <3300000>;
+			regulator-min-microvolt = <3104000>;
+			regulator-max-microvolt = <3104000>;
 			regulator-enable-ramp-delay = <250>;
 		};
 
@@ -354,8 +354,8 @@
 		};
 
 		vreg_bob: bob {
-			regulator-min-microvolt = <3296000>;
-			regulator-max-microvolt = <3328000>;
+			regulator-min-microvolt = <3504000>;
+			regulator-max-microvolt = <3800000>;
 			regulator-enable-ramp-delay = <500>;
 		};
 	};
@@ -517,8 +517,66 @@
 	status = "okay";
 };
 
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l1a_1p225>;
+	status = "okay";
+
+	panel: panel@0 {
+		compatible = "vivo,pd1809-sofeg04";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 8 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&panel_default>;
+
+		vddio-supply = <&vreg_l11a_1p8>;
+		vci-supply = <&vreg_l6b_3p3>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l1b_0p925>;
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <81 4>;
+
+	panel_default: panel-default-state {
+		te-pins {
+			pins = "gpio10";
+			function = "mdp_vsync";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		reset-pins {
+			pins = "gpio8";
+			function = "gpio";
+			drive-strength = <8>;
+			bias-disable;
+		};
+	};
 };
 
 &usb_1_hsphy {
