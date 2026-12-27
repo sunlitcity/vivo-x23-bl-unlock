@@ -1,0 +1,34 @@
+#!/bin/sh
+UP=$(uptime | sed 's/^ *//')
+C0=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null || echo 0)
+C6=$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq 2>/dev/null || echo 0)
+T0=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
+T1=$(cat /sys/class/thermal/thermal_zone1/temp 2>/dev/null || echo 0)
+VPH=$(cat /sys/bus/iio/devices/iio:device0/in_voltage_vph_pwr_input 2>/dev/null || echo 0)
+CE=$(cat /sys/kernel/x23_pm660/charging_enable 2>/dev/null || echo "?")
+FV=$(cat /sys/kernel/x23_pm660/float_voltage_mv 2>/dev/null || echo "?")
+USB_IP=$(ip -4 -o addr show usb0 2>/dev/null | awk '{print $4}')
+WLAN_IP=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}')
+DK_ST=$(rc-service docker status 2>/dev/null | awk '{print $NF}')
+DK_CNT=$(docker ps -q 2>/dev/null | wc -l)
+
+echo "========================================================"
+echo "  vivo X23 Bare-Metal Mainline Linux Server (x23-server)"
+echo "========================================================"
+echo "  Kernel  : $(uname -srm)"
+echo "  Uptime  : $UP"
+echo "  CPU     : 8 cores (Little $((C0/1000)) MHz / Big $((C6/1000)) MHz)"
+echo "  Temp    : pm660l=$((T0/1000)).$(((T0%1000)/100))C | pm660=$((T1/1000)).$(((T1%1000)/100))C"
+echo "  Memory  : $(free -h | awk '/Mem:/{print $3" / "$2" (avail "$7")"}') | ZRAM: $(free -h | awk '/Swap:/{print $3" / "$2}')"
+echo "  Storage : / $(df -h / | awk 'NR==2{print $3"/"$2" ("$5")"}') | /srv $(df -h /srv | awk 'NR==2{print $3"/"$2" ("$5")"}')"
+if [ "$CE" = "0" ]; then
+    echo "  Power   : HARDWARE PASSTHROUGH (Bypass, VPH=$((VPH/1000)) mV, Cap=${FV} mV)"
+else
+    echo "  Power   : CHARGING (VPH=$((VPH/1000)) mV, Cap=${FV} mV)"
+fi
+echo "  Screen  : $(/usr/local/bin/x23-screen status 2>/dev/null | sed 's/^AMOLED Screen: //')"
+echo "  Network : usb0=${USB_IP:-down} | wlan0=${WLAN_IP:-not connected}"
+echo "  Serial  : /dev/ttyGS0 (115200 8N1 USB CDC-ACM)"
+echo "  Docker  : ${DK_ST} (${DK_CNT} running containers, /srv/docker)"
+echo "========================================================"
+echo "  Commands: x23-status | x23-charge | x23-screen | x23-wifi-connect"

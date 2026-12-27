@@ -1,0 +1,4 @@
+#!/bin/sh
+# Sync NTP if internet reachable & persist clock timestamp for swclock
+ntpd -n -q -p ntp.aliyun.com >/dev/null 2>&1 || true
+[ -f /lib/rc/cache/shutdowntime ] && touch /lib/rc/cache/shutdowntime 2>/dev/null || true

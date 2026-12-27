@@ -1,0 +1,55 @@
+#!/bin/sh
+# 24/7 Anti-Swelling Battery Guard for vivo X23 Linux Server
+# Keeps battery in healthy ~50%-65% window (3.78V - 3.98V) using PM660 Hardware Passthrough!
+K=/sys/kernel/x23_pm660
+PSY=/sys/class/power_supply/pm660-charger
+IIO0=/sys/bus/iio/devices/iio:device0
+
+[ -d "$K" ] || modprobe x23_pm660_ctrl 2>/dev/null || exit 0
+
+# Initial safe passthrough + 3950 mV hardware float cap
+echo 0 > "$K/usbin_suspend" 2>/dev/null || true
+echo 3950 > "$K/float_voltage_mv" 2>/dev/null || true
+echo 0 > "$K/charging_enable" 2>/dev/null || true
+
+# Raise USB input limit automatically when on DCP/CDP wall charger (1500mA), keep 500mA on PC SDP
+adjust_icl() {
+    UTYPE=$(cat "$PSY/usb_type" 2>/dev/null || true)
+    case "$UTYPE" in
+        *"[DCP]"*|*"[CDP]"*)
+            echo 1500 > "$K/input_current_ma" 2>/dev/null || true
+            ;;
+        *)
+            echo 500 > "$K/input_current_ma" 2>/dev/null || true
+            ;;
+    esac
+}
+
+while true; do
+    if [ -d "$K" ]; then
+        VPH_UV=$(cat "$IIO0/in_voltage_vph_pwr_input" 2>/dev/null || echo 3900000)
+        VPH_MV=$((VPH_UV / 1000))
+        ONL=$(cat "$PSY/online" 2>/dev/null || echo 0)
+        SUSP=$(cat "$K/usbin_suspend" 2>/dev/null || echo 0)
+        CE=$(cat "$K/charging_enable" 2>/dev/null || echo 0)
+
+        # Hard safety floor: NEVER let battery drain low if USB was manually suspended
+        if [ "$SUSP" = "1" ] && [ "$VPH_MV" -le 3780 ]; then
+            echo 0 > "$K/usbin_suspend" 2>/dev/null || true
+            echo 0 > "$K/charging_enable" 2>/dev/null || true
+        fi
+
+        if [ "$ONL" = "1" ] && [ "$SUSP" = "0" ]; then
+            adjust_icl
+            echo 3950 > "$K/float_voltage_mv" 2>/dev/null || true
+            if [ "$VPH_MV" -le 3760 ] && [ "$CE" = "0" ]; then
+                # Top up gently toward 3950 mV
+                echo 1 > "$K/charging_enable" 2>/dev/null || true
+            elif [ "$VPH_MV" -ge 3960 ] && [ "$CE" = "1" ]; then
+                # Reached healthy ~60-65% window -> lock into hardware passthrough!
+                echo 0 > "$K/charging_enable" 2>/dev/null || true
+            fi
+        fi
+    fi
+    sleep 60
+done

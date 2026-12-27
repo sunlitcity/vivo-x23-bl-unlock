@@ -1,0 +1,3 @@
+#!/bin/sh
+fstrim / >/dev/null 2>&1 || true
+fstrim /srv >/dev/null 2>&1 || true

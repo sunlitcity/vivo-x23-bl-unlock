@@ -170,3 +170,35 @@ mainline-linux-7.4/
    - 登录后从只读挂载的 `/dev/sde4`（`modem`）复制 `mba.mbn`、`modem.mdt`、`modem.b*`、`modem*.jsn`、`wlanmdsp.mbn` 到 `/lib/firmware/`。
    - 执行 `resize2fs /dev/sda7` 扩满 4.9 GB 根分区，将 `/dev/sda16`（`userdata`）格式化为 `ext4` 挂载到 `/srv` 并写入 `/etc/fstab`。
    - 执行 `x23-wifi-connect "你的WiFi" "密码"` 连上无线网，即可拔掉 USB 线独立运行！
+
+---
+
+## 5. 7×24 服务器进阶强化：硬件充电直通、AMOLED 真物理熄屏与系统打磨
+
+面向长期插电、无人值守运行的小服务器场景，补充实现了以下硬件级与系统级增强（全部源码位于 [`mainline-linux-7.4/modules/x23_pm660_ctrl/`](../mainline-linux-7.4/modules/x23_pm660_ctrl/) 与 [`mainline-linux-7.4/alpine/`](../mainline-linux-7.4/alpine/)）：
+
+### 5.1 PM660 硬件充电直通（旁路供电，防 7×24 鼓包）
+
+- **硬件机制**：vivo X23 搭载高通 PM660（SMB2）充电芯片，实测 `CHGR_CFG2 (0x1051)` 的 `CHG_EN_SRC_BIT = 0`（允许软件命令控制）。通过内核模块 [`x23_pm660_ctrl.ko`](../mainline-linux-7.4/modules/x23_pm660_ctrl/x23_pm660_ctrl.c) 在 `/sys/kernel/x23_pm660/` 暴露安全可控的 sysfs 接口：
+  - `charging_enable`（写 `0` 清除 `0x1042` 充电位，同时保持 `0x1340` USB 输入导通 → **USB 经 PM660 开关电源直接给主板 `VPH_PWR` 供电，电芯 0 mA 停充**，断电瞬间仍无缝切回电池充当内置 UPS）
+  - `float_voltage_mv`（`3600..4400 mV`，按 `7.5 mV` 硬件步进写入 `0x1070`，默认锁在 `3950 mV` ≈ 60%–65% 黄金健康电量）
+  - `input_current_ma`（`300..2000 mA`，写入 `0x1370` + `0x1366`，识别到 `DCP/CDP` 墙充自动拉至 `1500 mA`，接电脑 `SDP` 保持安全 `500 mA`）
+  - `usbin_suspend`（临时断开 USB 输入以主动放电降电）
+- **工具与守护**：
+  - `x23-charge {status|bypass|on|full|discharge|float <mV>|limit <mA>}`：一键切换直通/充电/查看电压电流温度。
+  - `x23-battery-guard`：开机自启的 7×24 防鼓包守护进程，自动将电芯维持在 `3.76 V – 3.96 V` 健康区间并长期锁在硬件直通供电模式。
+
+### 5.2 AMOLED 面板真·物理熄屏与电源键监听
+
+- **问题原因**：vivo X23 的三星 AMOLED 面板（`mdss_dsi_pd1809_sofeg04`）运行在 DSI Command Mode（自带 GRAM 显存锁帧），无头服务器未加载 DRM 驱动时，仅清零 `/dev/fb0` 或按电源键无法让屏幕真正熄灭。
+- **硬件定位与解法**：从原厂 `dtbo` 定位到该面板的专属硬件复位脚为 **`TLMM GPIO 8`**（`sde_dsi_active` / `sde_dsi_suspend`）。
+  - [`x23-screen off`](../mainline-linux-7.4/alpine/x23-screen)：直接通过标准 Linux `/dev/gpiochip2` `GPIO_V2_GET_LINE_IOCTL` 将 `TLMM GPIO 8` 拉低（`out low`），使三星 AMOLED 驱动 IC 立即进入硬件复位熄屏（0 功耗、100% 纯黑、彻底防烧屏），并在开机脚本中自动执行。
+  - [`x23-pwrkeyd`](../mainline-linux-7.4/alpine/x23-pwrkeyd)：零 CPU 占用的阻塞式 `/dev/input/event0`（`pm8941_pwrkey`）监听守护进程——**短按（< 2.5s）立即触发 `x23-screen off` 物理熄屏**，**长按 4–7 秒触发安全 `sync && reboot` 优雅重启**。
+
+### 5.3 其他服务器细节与隐藏 Bug 修复
+
+1. **USB 网卡免配静态 IP（即插即用 DHCP）**：安装 `dnsmasq` 并严格限定仅监听 `usb0`（`port=0` 禁用 DNS、`dhcp-option=3` 与 `dhcp-option=6` 留空），插任意 Windows / Linux / macOS 电脑自动分配 `172.16.42.10..50` 且**绝不劫持宿主机默认网关与 DNS**。
+2. **2 GB LZ4 ZRAM 内存压缩交换区**：启用内核内置 `/dev/zram0`（[`15-zram.start`](../mainline-linux-7.4/alpine/15-zram.start)），防止 Docker 突发内存峰值触发 OOM，同时零 UFS 写入磨损。
+3. **只读 `rtc0` 断网时钟兜底**：启用 OpenRC `swclock` 服务 + 每小时定时同步阿里云 NTP 并刷新时间戳，断网冷重启也不再回到 1970 年。
+4. **长跑日志防爆盘与 UFS TRIM**：`rmtfs`/`tqftpserv` 静默输出，每日自动截断超过 5 MB 的 `docker.log`/`wpa.log`，每周对 `/` 和 `/srv` 执行 `fstrim` 保持 UFS 2.1 持久写速。
+5. **一站式健康总览面板**：安装 [`x23-status`](../mainline-linux-7.4/alpine/x23-status) 并在 SSH / 串口登录时自动展示内核、CPU 频率、温控、内存/ZRAM、UFS 存储、直通供电状态、熄屏状态、双网卡与 Docker 运行概况。

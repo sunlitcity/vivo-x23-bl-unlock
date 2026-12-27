@@ -1,0 +1,98 @@
+#!/bin/sh
+set -e
+K=/sys/kernel/x23_pm660
+PSY=/sys/class/power_supply/pm660-charger
+IIO0=/sys/bus/iio/devices/iio:device0
+
+[ -d "$K" ] || modprobe x23_pm660_ctrl 2>/dev/null || { echo "Error: x23_pm660_ctrl module not loaded"; exit 1; }
+
+read_int() {
+    v=$(cat "$1" 2>/dev/null || true)
+    case "$v" in
+        ''|*[!0-9-]*) echo 0 ;;
+        *) echo "$v" ;;
+    esac
+}
+
+show_status() {
+    CE=$(cat "$K/charging_enable")
+    US=$(cat "$K/usbin_suspend")
+    FV=$(cat "$K/float_voltage_mv")
+    ICL=$(cat "$K/input_current_ma")
+    RAW=$(cat "$K/status")
+    VPH_UV=$(read_int "$IIO0/in_voltage_vph_pwr_input")
+    VPH_MV=$((VPH_UV / 1000))
+    VBUS_UV=$(read_int "$PSY/voltage_now")
+    [ "$VBUS_UV" = "0" ] && sleep 0.2 && VBUS_UV=$(read_int "$PSY/voltage_now")
+    VBUS_MV=$((VBUS_UV / 1000))
+    IBUS_UA=$(read_int "$PSY/current_now")
+    IBUS_MA=$((IBUS_UA / 1000))
+    ONL=$(cat "$PSY/online" 2>/dev/null || echo 0)
+    HLT=$(cat "$PSY/health" 2>/dev/null || echo Unknown)
+    T0=$(read_int /sys/class/thermal/thermal_zone0/temp)
+    T1=$(read_int /sys/class/thermal/thermal_zone1/temp)
+
+    if [ "$ONL" = "0" ] || [ "$US" = "1" ]; then
+        MODE="BATTERY (Discharging / USB Suspended)"
+    elif [ "$CE" = "0" ]; then
+        MODE="HARDWARE PASSTHROUGH (Bypass: USB -> System, Battery Idle)"
+    else
+        MODE="CHARGING (Float Cap: ${FV} mV)"
+    fi
+
+    echo "=== vivo X23 PM660 Power & Passthrough Status ==="
+    echo "  Mode            : $MODE"
+    echo "  System/Bat VPH  : ${VPH_MV} mV"
+    echo "  USB VBUS / Cur  : ${VBUS_MV} mV / ${IBUS_MA} mA (online=${ONL}, health=${HLT})"
+    echo "  Input Cur Limit : ${ICL} mA"
+    echo "  Float Cap       : ${FV} mV"
+    echo "  PMIC Temp       : pm660l=$((T0/1000)).$(((T0%1000)/100))C | pm660=$((T1/1000)).$(((T1%1000)/100))C"
+    echo "  Hardware Regs   : $RAW"
+}
+
+case "${1:-status}" in
+    status)
+        show_status
+        ;;
+    bypass|passthrough|off)
+        echo 0 > "$K/usbin_suspend"
+        echo 3950 > "$K/float_voltage_mv"
+        echo 0 > "$K/charging_enable"
+        echo "Enabled HARDWARE PASSTHROUGH (USB powers board directly, battery charging OFF, float cap 3950 mV)."
+        show_status
+        ;;
+    on|charge)
+        echo 0 > "$K/usbin_suspend"
+        echo "${2:-4150}" > "$K/float_voltage_mv"
+        echo 1 > "$K/charging_enable"
+        echo "Enabled CHARGING (float cap ${2:-4150} mV)."
+        show_status
+        ;;
+    full)
+        echo 0 > "$K/usbin_suspend"
+        echo 4395 > "$K/float_voltage_mv"
+        echo 1 > "$K/charging_enable"
+        echo "Enabled FULL CHARGING (float cap 4395 mV)."
+        show_status
+        ;;
+    discharge)
+        echo 0 > "$K/charging_enable"
+        echo 1 > "$K/usbin_suspend"
+        echo "USB input suspended (running on battery to lower SoC). Run 'x23-charge bypass' to restore USB."
+        show_status
+        ;;
+    float)
+        [ -n "$2" ] || { echo "Usage: x23-charge float <3600..4400>"; exit 1; }
+        echo "$2" > "$K/float_voltage_mv"
+        show_status
+        ;;
+    limit)
+        [ -n "$2" ] || { echo "Usage: x23-charge limit <300..2000>"; exit 1; }
+        echo "$2" > "$K/input_current_ma"
+        show_status
+        ;;
+    *)
+        echo "Usage: x23-charge {status|bypass|on [mV]|full|discharge|float <mV>|limit <mA>}"
+        exit 1
+        ;;
+esac

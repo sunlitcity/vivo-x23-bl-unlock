@@ -7,3 +7,4 @@ xt_addrtype
 xt_conntrack
 xt_comment
 qcom-spmi-rradc
+x23_pm660_ctrl

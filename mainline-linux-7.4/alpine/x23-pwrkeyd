@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""
+vivo X23 Power Key Daemon (/dev/input/event0 -> pm8941_pwrkey)
+- Short press (< 2.5s): physically power off AMOLED panel (x23-screen off)
+- Medium hold (4.0s .. 7.5s, released before PMIC 8s hard-reset): graceful sync & reboot
+"""
+import os
+import struct
+import subprocess
+import time
+
+EV_KEY = 0x01
+KEY_POWER = 116
+# struct input_event on aarch64: tv_sec(q), tv_usec(q), type(H), code(H), value(i) = 24 bytes
+FMT = "qqHHi"
+SZ = struct.calcsize(FMT)
+
+def find_pwrkey_dev():
+    for i in range(6):
+        name_path = f"/sys/class/input/event{i}/device/name"
+        try:
+            if "pwrkey" in open(name_path).read():
+                return f"/dev/input/event{i}"
+        except Exception:
+            pass
+    return "/dev/input/event0"
+
+def log_kmsg(msg):
+    try:
+        with open("/dev/kmsg", "w") as k:
+            k.write(f"[x23-pwrkeyd] {msg}\n")
+    except Exception:
+        pass
+
+def main():
+    dev = find_pwrkey_dev()
+    log_kmsg(f"listening on {dev}")
+    press_ts = None
+    with open(dev, "rb", buffering=0) as f:
+        while True:
+            data = f.read(SZ)
+            if len(data) != SZ:
+                time.sleep(0.2)
+                continue
+            _, _, ev_type, code, value = struct.unpack(FMT, data)
+            if ev_type == EV_KEY and code == KEY_POWER:
+                if value == 1:
+                    press_ts = time.monotonic()
+                elif value == 0 and press_ts is not None:
+                    dur = time.monotonic() - press_ts
+                    press_ts = None
+                    if dur < 2.5:
+                        log_kmsg(f"short press ({dur:.2f}s) -> AMOLED screen off")
+                        subprocess.run(["/usr/local/bin/x23-screen", "off"], check=False)
+                    elif 4.0 <= dur <= 7.5:
+                        log_kmsg(f"medium hold ({dur:.2f}s) -> graceful reboot")
+                        subprocess.run(["sync"], check=False)
+                        subprocess.run(["reboot"], check=False)
+
+if __name__ == "__main__":
+    main()

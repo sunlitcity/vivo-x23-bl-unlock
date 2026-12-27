@@ -1,8 +1,17 @@
 #!/bin/sh
-# Bring up PM660 charging, Qualcomm WCN3990 Wi-Fi (wlan0), OLED black-out, and auto-connect Wi-Fi
+# vivo X23 Bare-Metal Headless Linux 7.4 Server Auto-Bringup:
+#   1. PM660 charging + Hardware Passthrough anti-swelling guard
+#   2. Power key daemon (short press = AMOLED off, 4-7s hold = graceful reboot)
+#   3. Auto physical AMOLED off (TLMM GPIO 8 LOW) after boot
+#   4. Qualcomm WCN3990 dual-band Wi-Fi (wlan0) + auto-reconnect
 (
-    # 1. Charging telemetry
+    # 1. Charging telemetry & PM660 hardware passthrough controller
     modprobe qcom-spmi-rradc 2>/dev/null || true
+    modprobe x23_pm660_ctrl 2>/dev/null || true
+
+    # Start 24/7 anti-swelling passthrough guard & power-key daemon
+    pgrep -f x23-battery-guard >/dev/null || /usr/local/bin/x23-battery-guard >/dev/null 2>&1 &
+    pgrep -f x23-pwrkeyd >/dev/null || /usr/local/bin/x23-pwrkeyd >/dev/null 2>&1 &
 
     # 2. Load Qualcomm IPC/Reset/RMTFS/PD-Mapper/MSS/Wi-Fi stack
     for ko in \
@@ -21,9 +30,9 @@
     modprobe qcom_q6v5_mss 2>/dev/null || true
     modprobe ath10k_snoc 2>/dev/null || true
 
-    # 3. Start read-only RMTFS + TFTP firmware server before booting MSS DSP
-    pgrep -x rmtfs >/dev/null || rmtfs -P -r >/var/log/rmtfs.log 2>&1 &
-    pgrep -x tqftpserv >/dev/null || tqftpserv >/var/log/tqftpserv.log 2>&1 &
+    # 3. Start read-only RMTFS (NEVER writes to modemst1/2) + TFTP firmware server
+    pgrep -x rmtfs >/dev/null || rmtfs -P -r >/dev/null 2>&1 &
+    pgrep -x tqftpserv >/dev/null || tqftpserv >/dev/null 2>&1 &
     sleep 2
 
     # 4. Boot Modem/WLAN Hexagon DSP
@@ -32,7 +41,11 @@
         [ "$STATE" = "offline" ] && echo start > /sys/class/remoteproc/remoteproc0/state 2>/dev/null || true
     fi
 
-    # 5. Wait up to 20s for wlan0, assign stable MAC, connect if configured
+    # 5. Physically power off AMOLED panel (TLMM GPIO 8 LOW -> 0 mW, zero burn-in!)
+    sleep 3
+    /usr/local/bin/x23-screen off >/dev/null 2>&1 || true
+
+    # 6. Wait up to 20s for wlan0, assign stable MAC, auto-connect Wi-Fi if configured
     for i in $(seq 1 20); do
         [ -d /sys/class/net/wlan0 ] && break
         sleep 1
@@ -46,7 +59,4 @@
             udhcpc -b -i wlan0 -x hostname:x23-server >/var/log/udhcpc-wlan0.log 2>&1 &
         fi
     fi
-
-    # 6. Clear AMOLED framebuffer to pure black (#000000) to prevent burn-in & save power
-    [ -c /dev/fb0 ] && dd if=/dev/zero of=/dev/fb0 bs=1M count=10 2>/dev/null || true
 ) &

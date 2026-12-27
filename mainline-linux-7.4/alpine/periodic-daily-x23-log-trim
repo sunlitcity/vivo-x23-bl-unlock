@@ -1,0 +1,6 @@
+#!/bin/sh
+# Prevent 24/7 log growth from filling rootfs
+for f in /var/log/docker.log /var/log/wpa.log /var/log/udhcpc-wlan0.log; do
+    [ -f "$f" ] && [ "$(wc -c < "$f")" -gt 5242880 ] && tail -c 524288 "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+done
+rm -f /var/log/docker.log.20* 2>/dev/null || true
