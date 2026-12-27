@@ -1,30 +1,36 @@
-# vivo X23 (`PD1809` / `V1809A`) Bootloader Unlock & Temporary Root Toolkit
+# vivo X23（PD1809 / V1809A）BL 解锁 与 临时 Root 工具包
 
-> Non-racing, deterministic **bootloader (BL) unlock** for vivo X23 achieved entirely in RAM on `keymaster64` — verified on a real device with `fastboot getvar unlocked` = **`unlocked: yes`** and `fastboot oem device-info` = **`Device unlocked: true`** — plus the complete **temporary root** toolkit used during research.
-
-## Credits & Contributors
-
-- **Repository Maintainer / Owner**: [yxd137396](https://github.com/yxd137396)
-- **Temporary Root Toolkit Contributor**: **`minimax m4`**
-- **BL Unlock Method & Exploit Chain Contributor**: **`kimik3.2flash`**
+> **在 vivo X23 真机上实测通过的无竞态、确定性 Bootloader（BL）解锁方案**——全程只在内存中操作安全芯片程序 `keymaster64`，不烧硬件熔丝、不刷写任何系统分区、不用 9008 线刷，解锁后 `fastboot getvar unlocked` 实测返回 **`unlocked: yes`**，`fastboot oem device-info` 实测返回 **`Device unlocked: true`**。同时完整附带研究过程中使用的**临时 Root 工具包**。
 
 ---
 
-## ⚠️ Read Before Doing Anything (Risks)
+## 👥 贡献者与署名
 
-1. **ONLY use on devices you own and are authorized to modify.**
-2. **Unlocking BL changes `/data` encryption context.** On the first boot into Android after setting unlock flags, the phone typically boots into Recovery showing **“解密失败 / 数据已损坏 / 恢复出厂设置”** (`Decrypt failed`). **You must factory-reset userdata (`/data`) to boot into Android desktop.** All personal data on the phone is erased by that step.
-3. **NEVER relock the bootloader (`fastboot flashing lock` / `oem lock`)** if you have custom, patched, or third-party images (`boot`, `system`, `vbmeta`, etc.) installed — doing so can cause a bootloop or hard brick.
-4. This project does **NOT** touch hardware secure-boot fuses (`0x201`/`0x204` are never called), does **NOT** write to `.text`, does **NOT** flash any system partitions for BL unlock, and does **NOT** use `9008`/`edl` flashing.
-5. License note: Files under `bl_unlock/` are original research code. Files under `temp_root/` and `temp_root/payload/` are the temporary root toolkit (credit: `minimax m4`) and include vendor helper files needed by that method — download/use at your own discretion.
+| 角色 | 贡献者 | 贡献内容 |
+|---|---|---|
+| **仓库维护者 / Maintainer** | **[yxd137396](https://github.com/yxd137396)** | 真机环境提供与测试、仓库维护与开源整理 |
+| **临时 Root 工具包贡献者** | **`minimax m4`** | 用户态临时 Root 提权工具包、`payload` 载荷（`bcall4`、`argvhold` 等）与恢复脚本、文档（位于 `temp_root/`） |
+| **BL 解锁方法与漏洞链贡献者** | **`kimik3.2flash`** | 无损 HMAC 栈泄露基址、`aw`/`ar` 内存读写原语链、GOT 熔丝与共享缓冲门禁绕过、原生 `0x202`/`0x203` `'BTMK'` 读写解锁方法与文档（位于 `bl_unlock/` 与 `docs/`） |
+
+> 完整署名信息也可查看 [`CREDITS.md`](./CREDITS.md)。本仓库的提交记录（Commits）中也分别保留了 `minimax m4` 与 `kimik3.2flash` 的作者/共同作者署名。
 
 ---
 
-## Verified Real-Device Results
+## ⚠️ 动手前必读（重要风险与副作用）
 
-Device: vivo X23 (`model=V1809A`, `device=PD1809`, `product=sdm710`, `keymaster64` `osPatchLevel=202105`).
+1. **仅限用于你本人所有、或已获明确授权测试的设备。**
+2. **解锁 BL 会导致 `/data`（用户数据分区）加密上下文失效**：设置解锁标志后第一次启动 Android 时，手机通常会进入 Recovery 界面提示 **“解密失败 / 您输入的密码正确无误，但您的数据已损坏 / 恢复手机出厂设置”**。**必须执行一次恢复出厂（格式化数据分区）才能正常进入系统桌面**——此操作会清空手机上的个人数据，操作前请自行备份。
+3. **绝对不要在刷入非官方/第三方镜像后回锁 BL**（`fastboot flashing lock` / `fastboot oem lock`）——回锁后官方 AVB 验签不通过，极易导致无法开机甚至变砖。
+4. 本解锁方案**不触碰物理安全熔丝**（绝不调用 `0x201`/`0x204`）、**不修改 `.text` 代码段**、**不为解锁刷写任何分区镜像**，也不需要 9008（edl）模式。解锁写入的标志存在安全存储 RPMB 的 `'BTMK'` 中，重启后持久保持。
+5. **版权说明**：`bl_unlock/` 下的解锁方法与代码为原创研究代码（MIT 许可）。`temp_root/` 与 `temp_root/payload/` 为 `minimax m4` 贡献的临时 Root 工具包，其中包含该提权方法运行所必需的厂商原始应用文件（`com.vivo.contentcatcher` APK 归 vivo 所有），请自行判断是否下载与使用。
 
-### Bootloader (fastboot)
+---
+
+## ✅ 真机实测验证结果
+
+测试设备：vivo X23（`model=V1809A`，`device=PD1809`，`product=sdm710`，`keymaster64` 安全补丁版本 `osPatchLevel=202105`）。
+
+### 1. Bootloader（fastboot）模式实测回显
 ```text
 $ fastboot getvar unlocked
 unlocked: yes
@@ -41,117 +47,118 @@ $ fastboot flashing get_unlock_ability
 OKAY
 ```
 
-### Android userspace properties (after factory reset & multiple normal reboots)
+### 2. Android 系统内部属性实测（恢复出厂后、多次普通重启后均保持）
 ```text
-ro.boot.flash.locked          = 0
-ro.boot.vbmeta.device_state   = unlocked
-ro.boot.verifiedbootstate     = orange
-sys.boot_completed            = 1
+ro.boot.flash.locked          = 0          (未加锁)
+ro.boot.vbmeta.device_state   = unlocked   (AVB 已解锁)
+ro.boot.verifiedbootstate     = orange     (AVB 橙色状态)
+sys.boot_completed            = 1          (正常开机完成)
 ```
 
-Full raw logs (serial number redacted) are in [`evidence/`](./evidence) and [`docs/VERIFICATION_LOGS.md`](./docs/VERIFICATION_LOGS.md).
+> 完整的真机原始验证日志见 [`evidence/`](./evidence/) 目录与 [`docs/VERIFICATION_LOGS.md`](./docs/VERIFICATION_LOGS.md)（为保护隐私，日志中的真实设备序列号已替换为 `REDACTED_SERIAL`）。
 
 ---
 
-## Part 1 — BL Unlock (Contributor: `kimik3.2flash`)
+## 第一部分：BL 解锁（贡献者：`kimik3.2flash`）
 
-### How it works (overview)
-1. **Non-crashing live `base` leak**: An HMAC key imported via `0x10b` with `KM_TAG_NO_AUTH_REQUIRED` (`0x700001f7`) is opened (`0x10f`), handles `[6,5]` aborted (`0x113`), and a precise `0x10b` out-of-bounds write sets `D[0x230]=0x1200` (`n=576` bytes, safely below the stack guard page) on handle `7`. Calling `0x112` (`hmac_finish`) copies stack LR pointers into `rbuf` **without crashing `keymaster64`** (`0x200` health check stays `0`). Two LR offsets (`+0x1cd0`, `+0x8e4`) cross-check to give live PIE `base`.
-2. **`aw` arbitrary write (self-calibrated, non-crashing)**: Clean up HMAC handles, then EC import + 12 EC opens + abort `[6,5]` restores deterministic heap geometry. A marker-write self-calibration loop points `D[0x240]` at a harmless marker cell in our own mapped ION `sbuf` (`sbuf_tz_va + 0x1000`) and finds the exact `(handle, X)` pair that performs the `0x111` overflow write (`D[0x240] + D[0x250]`).
-3. **`ar` arbitrary read**: Use `aw` to overwrite Table B's `0x10b` handler slot (`base + 0x2e038`) with the built-in 16-byte reader helper (`base + 0xa200`).
-4. **5-GOT RAM patch in ONE sequential span write**: Patch ONLY these GOT pointers to a `mov x0, xzr; ret` gadget (`base + 0xba4c`), preserving every other byte by reading with `ar` first:
-   - `qsee_is_sw_fuse_blown` (`base + 0x300e8`) → bypasses SW fuse gate (`-15`).
-   - 4 shared-buffer wrapper PLT slots (`base + 0x30158, 0x30160, 0x30168, 0x30170`) → makes `ISharedBuffer` wrappers return success (`0`) so native DeviceInfo I/O can target our mapped buffer.
-5. **Native `0x202` / `0x203` RPMB DeviceInfo I/O**: Call the TA's own `READ_KM_DEVICE_STATE` (`0x202`) and `WRITE_KM_DEVICE_STATE` (`0x203`) on logical `'BTMK'` LBA 0..7 (4096 bytes). Only `+0xd` and `+0xe` (`is_unlocked`, `is_unlock_critical`) are changed from `0` to `1`; every other byte is untouched and verified by a fresh `0x202` readback (with auto-rollback on mismatch). RAM GOT patches vanish on normal reboot while `'BTMK'` flags persist.
+### 解锁原理（简要四步）
+1. **无损泄露安全芯片内存基址（不崩芯片）**：通过带 `KM_TAG_NO_AUTH_REQUIRED`（`0x700001f7`）的 HMAC 密钥导入与句柄编排，利用 RSA 导入 `0x10b` 越界写精确修改 HMAC 句柄内部长度字段 `D[0x230]=0x1200`（泄露长度 `n=576` 字节，特意控制在栈末尾保护页之下），再调用 `0x112`（完成运算）把栈上的函数返回地址拷回普通内存。从两个 LR（`+0x1cd0`、`+0x8e4`）交叉验证算出 `keymaster64` 的运行时真实基址 `base`，且芯片继续健康工作（`0x200` 健康检查返回 `0`）。
+2. **自校准拿到任意写（`aw`）**：清理剩余 HMAC 句柄后，导入 EC 密钥并做固定的开/删句柄序列恢复确定堆几何，用“往自己内存格子写标记”的非崩溃自校准循环，精准找出被 `0x111` 溢出写（写到 `D[0x240] + D[0x250]`）控制的句柄与偏移 `X`。
+3. **劫持分发表拿到任意读（`ar`）**：用 `aw` 把命令分发表 Table B 中 `0x10b` 的处理函数指针（`base + 0x2e038`）改为安全芯片自带的 16 字节读取函数（`base + 0xa200`），之后发 `0x10b` 即可读取任意内存地址。
+4. **一次顺序跨度写改 5 个 GOT 指针 + 调原生官方命令读写**：用 `ar` 读出目标区间原值、只替换 5 个 GOT 槽（熔丝检查 `qsee_is_sw_fuse_blown` 在 `0x300e8`，4 个共享缓冲区注册/解注册包装函数在 `0x30158..0x30170`）为 `mov x0, xzr; ret`（`base + 0xba4c`），其它字节原样写回。然后调用 `keymaster64` **原生的** `0x202`（读）把 `'BTMK'` 4096 字节读出来备份，**只把 `+0xd` 和 `+0xe` 两个字节从 `0` 改成 `1`**（其余 4094 字节一字不动），调原生 `0x203`（写）写回，并换独立缓冲区用 `0x202` 重新读回校验（不一致会自动写回原件回滚）。正常重启后内存补丁自动消失，`'BTMK'` 解锁标志永久保留。
 
-Full in-depth writeup, disassembly notes, cross-firmware porting guide, and 13 hard-earned pitfalls: **[`docs/BL_UNLOCK_METHOD_zh.md`](./docs/BL_UNLOCK_METHOD_zh.md)** (中文).
+👉 **完整的中文原理剖析、反汇编细节、跨固件/跨机型参数标定指南与 13 条踩坑清单，请阅读：[《BL 解锁完整方法文档》](docs/BL_UNLOCK_METHOD_zh.md)**。
 
-### Running the BL unlock / read-only backup tool
+### 怎么运行 BL 工具
 
-**Prerequisite**: A rooted Android environment on the target phone where you can run a native ARM64 ELF as root (either Magisk/KernelSU `su`, or the included `temp_root/` toolkit). `adb` must be in your PC's `PATH`.
+**前置条件**：手机处于 **root 环境**（可以用 Magisk / KernelSU 的 `su`，或者用本仓库第二部分 `temp_root/` 提供的临时 root），电脑上安装了 Google `platform-tools` 并确保 `adb` 在 `PATH` 环境变量里。
 
 ```bash
 cd bl_unlock
 
-# 1) READ-ONLY backup of 'BTMK' 4096B (default safe mode — NEVER writes RPMB):
-#    Works with Magisk `su` (--exec-mode su) or temporary root 31337 socket (--exec-mode socket, default auto).
+# 1) 只读备份 'BTMK' 4096 字节（默认安全模式，绝不写分区）：
+#    Magisk/KernelSU 用户用 --exec-mode su；用本仓库临时 root 的用户用 --exec-mode socket（或默认 auto 自动识别）
 python run_vkm_tool.py --mode 1 --use-prebuilt --exec-mode su --no-clean-reboot
 
-# 2) Full unlock write (writes ONLY +0xd=1, +0xe=1, verifies readback & auto-rolls back on mismatch):
-#    Performs a clean reboot first for deterministic heap geometry (with Magisk su):
+# 2) 执行解锁写入（只写 +0xd=1, +0xe=1，带回读验证和失败自动回滚；默认先干净重启保证堆状态稳定）：
 python run_vkm_tool.py --mode 2 --use-prebuilt --exec-mode su
 
-# 3) Restore factory lock flags (+0xd=0, +0xe=0) via native keymaster 0x203 (NOT `fastboot oem lock`!):
+# 3) 把解锁标志恢复回锁状态（+0xd=0, +0xe=0，通过 keymaster 原生接口写回，不是 fastboot oem lock）：
 python run_vkm_tool.py --mode 3 --use-prebuilt --exec-mode su
 ```
 
-- `--use-prebuilt` pushes the included compiled ARM64 binary `bl_unlock/vkm_reusable`.
-- Omit `--use-prebuilt` to compile from source (`bash bl_unlock/build.sh` on Linux/WSL with `aarch64-linux-gnu-gcc`; on Windows WSL run from repo root via `wsl bash bl_unlock/build.sh`).
-- Serial number is auto-detected when a single device is connected (`--serial <SERIAL>` to override).
-- Linker `.so` files (`libQSEEComAPI.so`, `libc.so`) for building are included in `bl_unlock/devlibs/`.
+参数说明：
+- `--use-prebuilt`：直接使用仓库里已编译好的 ARM64 程序 `bl_unlock/vkm_reusable`（不用装编译器）。去掉它则现场交叉编译（Linux/WSL 下可运行 `bash bl_unlock/build.sh`，需要 `aarch64-linux-gnu-gcc`）。
+- 手机序列号在只连接一台设备时自动识别（多台设备时用 `--serial <序列号>` 指定）。
+- 编译所需的 `libQSEEComAPI.so` 和 `libc.so` 已放在 `bl_unlock/devlibs/`。
 
 ---
 
-## Part 2 — Temporary Root Toolkit (Contributor: `minimax m4`)
+## 第二部分：临时 Root 工具包（贡献者：`minimax m4`）
 
-This is a **temporary root** (userland service exploit via `com.vivo.contentcatcher` `CatcherService`, payload listener on `127.0.0.1:31337`). Root is **lost on reboot**; re-run the restore script after booting to desktop.
+这是通过 `com.vivo.contentcatcher` 的 `CatcherService` 触发的**用户态临时 Root**，监听本机 `127.0.0.1:31337` 端口。
+**特点：只要不重启手机，root 一直有效；每次手机重启后 root 会消失，需重新运行恢复脚本一次（无需刷机）。**
 
-### Requirements
-- Android `platform-tools` (`adb`) in `PATH` (or place `platform-tools/` under `temp_root/tools/platform-tools/`).
-- USB debugging enabled, phone booted to desktop, screen unlocked (script swipes up assuming no lock-screen PIN).
+### 前置条件
+- 电脑安装好 `adb`（`adb` 加入 `PATH`，或者把 `platform-tools` 文件夹放到 `temp_root/tools/platform-tools/`）。
+- 手机已正常开机进入桌面，**USB 调试已开启**，数据线连接稳定；**建议不要设锁屏密码**（脚本会自动滑屏解锁，若设了密码请先手动解锁屏幕）。
 
-### Usage (PowerShell on Windows)
+### 使用方法（Windows PowerShell）
+在仓库根目录下执行：
 ```powershell
-# From repository root:
+# 一键恢复临时 root（自动识别连接的手机，约 30-90 秒）：
 .	emp_rootestore-full-root.ps1
 
-# Or run just the checks / root shell helper:
+# 自检 root 通道与 su 域：
 .	emp_root\check-root.ps1
+
+# 执行 root 命令（u:r:su:s0 域，保持 SELinux Enforcing）：
 .	emp_root\su.ps1 "id"
+
+# 临时以 Permissive 模式执行单条命令后自动恢复：
 .	emp_root\su.ps1 -Permissive "getenforce"
 ```
 
-Successful verification looks like:
+恢复成功的标志是输出类似：
 ```text
 uid=0(root) gid=1000(system) ... context=u:r:su:s0
 Enforcing
 [OK] 完整 root 已恢复（su 域可用，SELinux=Enforcing）
 ```
 
-More details: [`temp_root/README.md`](./temp_root/README.md) and [`temp_root/FULL-ROOT-GUIDE-v2.md`](./temp_root/FULL-ROOT-GUIDE-v2.md).
+更详细的排错说明见 [`temp_root/README.md`](./temp_root/README.md) 与 [`temp_root/FULL-ROOT-GUIDE-v2.md`](./temp_root/FULL-ROOT-GUIDE-v2.md)。
 
 ---
 
-## Repository Layout
+## 目录结构
 
 ```text
-├── README.md                  # This file (English + Chinese overview & credits)
-├── CREDITS.md                 # Contributor credits
-├── LICENSE                    # MIT license (covers original source code)
-├── bl_unlock/                 # BL unlock C exploit source, runner, prebuilt ELF, build script (Contributor: kimik3.2flash)
-│   ├── vkm_reusable.c
-│   ├── vkm_reusable           # Prebuilt ARM64 ELF (built from vkm_reusable.c)
-│   ├── run_vkm_tool.py        # Runner (supports Magisk `su` and temp-root `socket`)
-│   ├── simple_sh.py
-│   ├── km_unlock_v2.c         # Reference / REQ10B_TPL source
-│   ├── gen_vkm_header.py / vkm_req10b_tpl.h
-│   ├── build.sh
-│   └── devlibs/               # libQSEEComAPI.so & libc.so for linking
-├── temp_root/                 # Temporary root scripts, payload, guides (Contributor: minimax m4)
+├── README.md                  # 本说明（中文为主，署名与使用指南）
+├── CREDITS.md                 # 贡献者详细署名
+├── LICENSE                    # MIT 开源许可（原创代码部分）
+├── bl_unlock/                 # BL 解锁源码、已编译程序、运行脚本与链接库（贡献者：kimik3.2flash）
+│   ├── vkm_reusable.c         # 参数化解锁核心 C 源码
+│   ├── vkm_reusable           # 已编译好的 ARM64 可执行程序
+│   ├── run_vkm_tool.py        # 运行器（支持 Magisk su 与临时 root socket 双模式）
+│   ├── simple_sh.py / build.sh / gen_vkm_header.py / vkm_req10b_tpl.h / km_unlock_v2.c
+│   └── devlibs/               # libQSEEComAPI.so 与 libc.so（交叉链接用）
+├── temp_root/                 # 临时 Root 脚本、payload 与说明文档（贡献者：minimax m4）
 │   ├── restore-full-root.ps1 / redeploy.ps1 / check-root.ps1 / su.ps1 / root.ps1
 │   └── payload/
-├── docs/                      # Full methodology & porting guide, verification summary
-└── evidence/                  # Serial-redacted real verification logs + original locked 'BTMK' 4096B backup
+├── docs/                      # 完整中文方法论文档与验证说明
+└── evidence/                  # 序列号脱敏后的真机验证日志 + 解锁前原始锁状态 BTMK 4096B 备份
 ```
 
 ---
 
-## 中文速览
+## English Summary (for international readers)
 
-- **贡献者署名**：
-  - 仓库维护者：`yxd137396`
-  - 临时 Root 工具贡献者：`minimax m4`
-  - BL 解锁方法与漏洞链贡献者：`kimik3.2flash`
-- **实测效果**：真机 fastboot 查询 `unlocked: yes`、`Device unlocked: true`、`Device critical unlocked: true`、`get_unlock_ability: 1`；Android 内 `ro.boot.flash.locked=0`、`ro.boot.vbmeta.device_state=unlocked`、`ro.boot.verifiedbootstate=orange`，多次普通重启持久保持。
-- **副作用（重要）**：解锁后 `/data` 数据加密失效，第一次进系统会提示“解密失败/恢复出厂设置”，需格式化数据分区才能进桌面（会清空本机个人数据）。
-- **用法详见上文英文分步命令与 [`docs/BL_UNLOCK_METHOD_zh.md`](./docs/BL_UNLOCK_METHOD_zh.md) 完整中文技术文档**。
+**vivo X23 (`PD1809` / `V1809A`, SDM710) non-racing bootloader unlock & temporary root toolkit**, verified on real hardware (`unlocked: yes`, `Device unlocked: true`, `ro.boot.flash.locked=0`, `vbmeta.device_state=unlocked`, `verifiedbootstate=orange`).
+
+- **Maintainer / Owner**: [yxd137396](https://github.com/yxd137396)
+- **Temporary Root Toolkit Contributor**: **`minimax m4`** (`temp_root/`)
+- **BL Unlock Method & Exploit Chain Contributor**: **`kimik3.2flash`** (`bl_unlock/`)
+
+The BL unlock exploits three memory vulnerabilities inside the stock `keymaster64` TA (RSA import `0x10b` OOB write, EC `0x111` sequential OOB write, HMAC `0x112` stack over-read) to obtain live `base`, arbitrary read/write, patch 5 GOT entries in RAM (`qsee_is_sw_fuse_blown` + 4 shared-buffer wrappers → `mov x0, xzr; ret`), and invoke native `0x202`/`0x203` RPMB DeviceInfo commands to set only `+0xd`/`+0xe` to `1` (verified by fresh readback + auto-rollback, zero hardware fuses blown, no partition flashing).
+
+Usage: see Part 1 (`bl_unlock/run_vkm_tool.py`) and Part 2 (`temp_root/restore-full-root.ps1`) above. **Warning**: unlocking invalidates `/data` encryption keys (factory reset required on next Android boot). Never relock BL with non-stock images. Use only on devices you own.
