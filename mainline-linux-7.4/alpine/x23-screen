@@ -130,12 +130,12 @@ def screen_on(brightness=None):
         print("DRM panel driver not loaded; cannot wake screen.", file=sys.stderr)
         sys.exit(1)
     br = save_brightness(brightness) if brightness is not None else get_saved_brightness()
+    # Render live status into tty1 buffer BEFORE waking panel so first frame is clean
+    render_tty1()
     write_file(FB_BLANK, "0\n")
-    time.sleep(0.08)
     bl_path = os.path.join(BL_DIR, "brightness")
     if os.path.exists(bl_path):
         write_file(bl_path, f"{br}\n")
-    render_tty1()
     actual = read_file(os.path.join(BL_DIR, "actual_brightness"), "?")
     print(f"AMOLED Screen: ON (dpms=On, brightness={br}/1023, actual={actual})")
 
