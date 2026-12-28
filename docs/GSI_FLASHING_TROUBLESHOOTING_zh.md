@@ -225,3 +225,7 @@ adb shell "settings put global ntp_server ntp.aliyun.com"
    `avb_custom_key.pem` 是后续更新 `boot`/`recovery`/`vbmeta` 的必备私钥（切勿公开上传）。
 4. **恢复原厂系统时**：
    刷回全部原厂备份分区后，执行 `fastboot erase avb_custom_key` 清除自定义公钥槽位。**任何时候切勿触碰 `xbl`/`abl`/`tz`/`keymaster`/`modemst1`/`modemst2`/`fsg`/`fsc`/`persist`/`devinfo` 等关键底层分区，也绝对不要在刷有非原厂镜像的情况下回锁 BL！**
+
+---
+
+> **延伸阅读**：关于“为什么解了 BL 锁之后刷 GSI 和主线 Linux 依然如此麻烦——哪些与 BL 解锁方式有关，哪些源于 vivo 原厂 ABL、4.9 内核暗桩与高通平台限制”，详见 [《裸机主线 Linux 7.4 移植与踩坑实录》第 8 章](MAINLINE_LINUX_74_PORTING_zh.md#8-深度复盘为什么-vivo-x23-解了-bl-锁后刷机依然这么麻烦)。

@@ -234,3 +234,59 @@ mainline-linux-7.4/
   - [`x23-screen`](../mainline-linux-7.4/alpine/x23-screen) 升级支持 `on [10..1023] | off | toggle | brightness <10..1023> | status`：亮屏时通过 `/sys/class/graphics/fb0/blank` 解除消隐、写入背光并自动在 `/dev/tty1` 渲染实时服务器仪表盘；灭屏写入 `4`（`FB_BLANK_POWERDOWN`）彻底断电至 0 mW。
   - [`x23-pwrkeyd`](../mainline-linux-7.4/alpine/x23-pwrkeyd) 升级为**短按（`< 2.5s`）真·亮灭屏切换**（亮屏后自带 **180 秒 OLED 防烧屏自动息屏保护**，手动再次短按立即熄屏），**长按（`4.0–7.5s`）安全 `sync && reboot`**。
 - **实机验证**：冷重启自动加载 `dispcc-sdm845` / `panel-vivo-pd1809-sofeg04` / `msm`，`fb0` 自动接管为 `msm-kmsdrmfb`（`1080x2340`），开机自动息屏待机；多次执行 `x23-screen toggle` 验证关屏时 `ldo11` / `ldo6` 双轨 `disabled`，亮屏时双轨恢复且从三星面板 IC 硬件回读 `actual_brightness = 360/1023` 完全一致。
+- **电源键亮屏“先亮一下 → 黑一下 → 再正常亮屏”排查与修复**：
+  - **现象**：短按电源键唤醒时，屏幕先闪亮一下、立刻变黑、再重新亮起。
+  - **根因**：内核虚拟终端驱动（VT `keyboard.c`）同样监听 `/dev/input/event0`（`pm8941_pwrkey`）。按下瞬间 VT 抢先执行 `unblank_screen()` 唤醒 `fb0`；约 0.15 秒后松手，`x23-pwrkeyd` 读取 `dpms` 发现已是 `On`，误判当前本就亮屏而执行 `x23-screen off`，导致两者互抢事件。
+  - **修复**：在 `x23-pwrkeyd` 中对 `/dev/input/event0` 调用 `ioctl(..., EVIOCGRAB, 1)` 独占电源键输入事件（`event0` 仅含电源键，音量键位于独立设备 `event1`），并调整 `x23-screen on` 先在息屏状态下把实时状态仪表盘渲染入 `/dev/tty1`，再一次性解除消隐并设置背光，彻底消除双闪。
+
+
+---
+
+## 7. SDM670 大小核调度、睿频实测、超频限制与温控现状
+
+### 7.1 实机调度与睿频验证（主线 Linux 7.4）
+
+在真机上对 SoC 拓扑、EAS 能效调度、`qcom-cpufreq-hw` 硬件调频表及实际算力进行了完整压测：
+
+| 项目 | 实机检测与实测结果 |
+|---|---|
+| **SoC 硬件身份** | `machine=SDM670`，`soc_id=336`，`revision=1.1`（6× Cortex-A55 `part=0x803` + 2× Cortex-A75 `part=0x802`） |
+| **大小核权重与 EAS** | 小核 `cpu0..5` `capacity=522`，大核 `cpu6..7` `capacity=1024`；`sched_energy_aware=1`，`energy_model` 已同时注册大小核两个簇 |
+| **硬件频率表（`schedutil`）** | 小核簇 `policy0`：`300 – 1708.8 MHz`（9 档）；大核簇 `policy6`：`300 – 1996.8 MHz`（10 档，`boost` 无隐藏更高档） |
+| **单线程自动迁移** | 不绑核运行单线程 `sha256sum`，连续采样全部自动调度到 **大核 `cpu7` @ `1996 MHz`**，小核簇停留在 `748 MHz` |
+| **8 核全核满载** | 8 线程并发压测稳定跑满 **`1708 MHz`（小核）/ `1996 MHz`（大核）**；停载 1.5 秒内平滑回落至 `748 / 825 MHz` |
+| **大小核真实算力差** | 256 MB SHA-256 绑核对比：小核 `cpu0` **`43.8 MB/s`**（5.845s）vs 大核 `cpu6` **`79.2 MB/s`**（3.231s，**1.81×**） |
+| **深度休眠与 L3** | PSCI OSI `cpuidle`（`WFI` + `cpu-sleep-0-0`）生效；`icc-osm-l3.ko` 负责 L3 缓存带宽/频率联动 |
+
+### 7.2 为什么这颗 CPU 无法软件超频？
+
+从高通骁龙 845 / 670 / 710 这代起，CPU 调频调压（DVFS）从内核移交给了硬件模块 **OSM（Operating State Manager）+ CPRh**：
+- 开机早期由带硬件签名的 XBL / TrustZone 依据芯片出厂 Speed-Binning 熔丝，将合法频率-电压档位表（LUT）写入 OSM 硬件寄存器，随后通过 **TZ/XPU 硬件锁死写保护**。
+- Linux 的 `qcom-cpufreq-hw` 驱动只能只读该表并写入档位索引（`0..9`），既无法修改 PLL 倍频也无法手动加压，因此 `1.71 GHz / 2.00 GHz` 是这颗 SDM670 的硬上限（无论原厂安卓内核还是主线 Linux 均如此）。
+- 服务器实战优化建议：低延迟负载可将 `scaling_governor` 切至 `performance` 消除调频爬坡延迟，关键单线程服务用 `taskset -c 6,7` 固定在大核，并配合被动铝片或小风扇保障长期满载不降频。
+
+### 7.3 已知待完善项：SoC 内部 `tsens` 软件温控节点
+
+内核已编译 `CONFIG_QCOM_TSENS=y`、`CONFIG_CPU_THERMAL=y`、`CONFIG_QCOM_LMH=m`，但主线 Linux 7.4 上游 `sdm670.dtsi` 尚未补齐 `tsens0`/`tsens1`/`lmh`/`thermal-zones` 设备树节点，因此目前 `/sys/class/thermal/` 仅显示两颗 PMIC 芯片温度（`pm660l-thermal` / `pm660-thermal`）。虽然高通底层固件（AOP/TZ）仍保留硬件过温关机兜底，日常轻中载无风险，但若需 7×24 全核满载编译或转码，后续建议从原厂 DTB 移植 `tsens`/`thermal-zones` 节点以获得完整的每核温度监控与平滑软件温控降频。
+
+---
+
+## 8. 深度复盘：为什么 vivo X23 解了 BL 锁后刷机依然这么麻烦？
+
+很多折腾到这里的同学都会产生同一个疑问：**“刷 GSI 踩一堆坑、移植主线 Linux 又踩一堆坑，是不是因为 BL 锁没解彻底，或者解锁方式本身有问题？”**
+
+先给明确结论：**不是 BL 解锁没解干净。** 仓库中 `kimik3.2flash` 的方案已经把 Bootloader（`unlocked: yes`、`Device critical unlocked: true`）、内核启动参数（`ro.boot.flash.locked=0`）与 AVB 状态（`unlocked / orange`）三层锁状态完整、持久、且不损物理熔丝地打开了——没有这套克制且可逆的解锁，后续所有 GSI 与裸机 Linux 移植根本无从谈起。
+
+真正让 vivo X23 刷机异常折腾的，是**“解锁方式固有边界 + vivo 原厂魔改 + 高通平台安全架构 + 硬件主线缺口”**五层因素叠加的结果，其中**绝大多数坑即便官方给你“官解 BL”也一样躲不掉**：
+
+| 阻碍类别 | 具体表现与踩坑点 | 是否属于 BL 解锁方式本身的问题？ |
+|---|---|---|
+| **1. 状态位解锁的固有边界** | 沿用原厂签名的 vivo ABL（`LinuxLoader.efi`），仅翻开持久化锁标志位，未替换/魔改 ABL 本体：<br>• `fastboot` 仍缺失 `fastboot boot`、`fastboot reboot recovery` 等调试命令；<br>• 仍需通过 `fastboot flash avb_custom_key` 注入自签名公钥，且 `vbmeta` 只能用 `flags=1`（不能用 `flags=2/3` 直接彻底关闭验签）；<br>• 解锁瞬间 `/data` 加密上下文失效，首次开机必然进入“解密失败”需清空恢复出厂。 | **部分相关（但属正常设计边界）**。<br>在不破坏物理熔丝、不替换高通签名链的前提下，保留原厂 ABL 是最安全、最可逆的路线；而 `/data` 加密失效是所有高通 FBE 机型解锁 BL 的标准行为。 |
+| **2. vivo 原厂 ABL 的严苛解析器（主线最大拦路虎）** | 2018 年版 `LinuxLoader.efi` 存在多项硬编码假定：<br>• ARM64 `Image` 头 `text_offset` 必须是 `0x80000`（现代主线默认为 `0x0`，直接静默弹回 Fastboot）；<br>• 必须保留原厂 7 个附加 DTB 与 `dtbo` 匹配校验，外部替换 DTB 即拒载；<br>• Gzip 解析器拒载 `FLG=0x04 (FEXTRA)` 且不允许流尾补零，必须凑出天然 `FLG=0x00` 且 4 字节对齐紧贴 `0xd00dfeed`。 | **无关（纯粹是 vivo/高通老版 ABL 自身的限制）**。<br>就算官方官解 BL，这些启动器解析约束依然 100% 存在。 |
+| **3. vivo 原厂 4.9 内核与安卓层的“反第三方”暗桩（GSI 最大拦路虎）** | • 原厂 `4.9.112-perf+` 内核埋有反第三方系统 Hook，拦截 Android 10+ 两阶段 `init` 触发 5 秒重启循环（需精准修补 5 条指令并去 `/vendor` 的 `,avb`）；<br>• 高通 Keymaster 3.0 强校验 `boot.img` 的 `os_version` 与补丁日期，不匹配即卡开机动画；<br>• `vendor` 强制 `forceencrypt=footer` 且 `userdata` 固定走 F2FS（不能用 `fastboot -w`）；<br>• 4.9 内核过于陈旧，与 Android 13+ ABI 脱节，可用第三方包极少。 | **无关（vivo 原厂内核防魔改 + 老旧 4.9 内核历史债务）**。<br>哪怕解锁状态完全开放，原厂内核自己就会杀掉非官方 `init`。 |
+| **4. 高通 SDM670 平台硬件安全架构** | • TrustZone 保留内存比上游多出 24 MB 缺口，踩中直接硬重启；<br>• CPU 频率表由签名固件写入 OSM 并由 TZ 锁死，无法软件超频；<br>• WCN3990 Wi-Fi 深度耦合 Modem Hexagon DSP / QMI / RMTFS / PD-Mapper，且主线驱动不主动调压导致 5 GHz 功放欠压。 | **无关（高通 SoC 硬件安全隔离与闭源协处理器架构）**。 |
+| **5. 专有外设缺少主线驱动** | 三星 `SOFEG04` AMOLED 面板、PM660 充电直通控制、`sdm670.dtsi` 缺失的 `tsens` 温控节点，均需从原厂 `dtbo`/寄存器逆向提取参数并手写驱动或设备树。 | **无关（冷门商业机型的 Linux 主线化常态）**。 |
+
+**一句话总结**：
+- **`kimik3.2flash` 的 BL 解锁方式本身非常干净、克制且安全**（零熔丝损伤、可逆回锁、全量备份与回读回滚），它**不是**刷机麻烦的罪魁祸首；
+- 刷机之所以难，主要难在 **vivo 极其保守的原厂 ABL（裁剪命令 + 严苛验签与 gzip/DTB 校验）+ 原厂 4.9 内核里针对第三方 `init` 的暗桩 + 2018 年老平台的闭源高通固件生态**。好在经过这轮完整踩坑，无论是安卓 GSI 还是裸机主线 Linux 7.4，所有绕过方法、补丁脚本和驱动源码现已全部沉淀在本仓库中，后续复现不再需要重走弯路。
