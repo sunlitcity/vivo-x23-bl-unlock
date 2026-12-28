@@ -3,6 +3,7 @@ set -e
 K=/sys/kernel/x23_pm660
 PSY=/sys/class/power_supply/pm660-charger
 IIO0=/sys/bus/iio/devices/iio:device0
+IIO1=/sys/bus/iio/devices/iio:device1
 
 [ -d "$K" ] || modprobe x23_pm660_ctrl 2>/dev/null || { echo "Error: x23_pm660_ctrl module not loaded"; exit 1; }
 
@@ -14,23 +15,52 @@ read_int() {
     esac
 }
 
+tz_read() {
+    for z in /sys/class/thermal/thermal_zone*; do
+        [ "$(cat "$z/type" 2>/dev/null)" = "$1" ] && { cat "$z/temp" 2>/dev/null; return; }
+    done
+    echo 0
+}
+
+fmt_c() {
+    v="$1"
+    if [ "$v" -lt 0 ]; then
+        av=$((-v))
+        echo "-$((av/1000)).$(((av%1000)/100))C"
+    else
+        echo "$((v/1000)).$(((v%1000)/100))C"
+    fi
+}
+
 show_status() {
     CE=$(cat "$K/charging_enable")
     US=$(cat "$K/usbin_suspend")
     FV=$(cat "$K/float_voltage_mv")
     ICL=$(cat "$K/input_current_ma")
     RAW=$(cat "$K/status")
+    FG_RAW=$(cat "$K/fg_status" 2>/dev/null || echo "N/A")
+
+    SOC=$(read_int "$K/battery_soc")
+    VBAT_MV=$(read_int "$K/battery_voltage_mv")
+    IBAT_MA=$(read_int "$K/battery_current_ma")
+    BTEMP_MC=$(read_int "$K/battery_temp_mc")
+
     VPH_UV=$(read_int "$IIO0/in_voltage_vph_pwr_input")
     VPH_MV=$((VPH_UV / 1000))
-    VBUS_UV=$(read_int "$PSY/voltage_now")
-    [ "$VBUS_UV" = "0" ] && sleep 0.2 && VBUS_UV=$(read_int "$PSY/voltage_now")
-    VBUS_MV=$((VBUS_UV / 1000))
-    IBUS_UA=$(read_int "$PSY/current_now")
-    IBUS_MA=$((IBUS_UA / 1000))
+
+    # Read real USB VBUS/IBUS from PM660 RRADC (iio:device1)
+    VBUS_MV=$(awk 'BEGIN{r=ARGV[1]+0; s=ARGV[2]+0; printf "%d", (r*s)/1000}' \
+        "$(cat "$IIO1/in_voltage0_raw" 2>/dev/null || echo 0)" \
+        "$(cat "$IIO1/in_voltage0_scale" 2>/dev/null || echo 0)")
+    IBUS_MA=$(awk 'BEGIN{r=ARGV[1]+0; s=ARGV[2]+0; printf "%d", (r*s)/1000}' \
+        "$(cat "$IIO1/in_current0_raw" 2>/dev/null || echo 0)" \
+        "$(cat "$IIO1/in_current0_scale" 2>/dev/null || echo 0)")
+
     ONL=$(cat "$PSY/online" 2>/dev/null || echo 0)
     HLT=$(cat "$PSY/health" 2>/dev/null || echo Unknown)
-    T0=$(read_int /sys/class/thermal/thermal_zone0/temp)
-    T1=$(read_int /sys/class/thermal/thermal_zone1/temp)
+    UTYPE=$(cat "$PSY/usb_type" 2>/dev/null | sed -n 's/.*\[\([^]]*\)\].*/\1/p')
+    T_PM660L=$(tz_read pm660l-thermal)
+    T_PM660=$(tz_read pm660-thermal)
 
     if [ "$ONL" = "0" ] || [ "$US" = "1" ]; then
         MODE="BATTERY (Discharging / USB Suspended)"
@@ -40,14 +70,16 @@ show_status() {
         MODE="CHARGING (Float Cap: ${FV} mV)"
     fi
 
-    echo "=== vivo X23 PM660 Power & Passthrough Status ==="
+    echo "=== vivo X23 PM660 Power & Fuel Gauge Status ==="
     echo "  Mode            : $MODE"
-    echo "  System/Bat VPH  : ${VPH_MV} mV"
-    echo "  USB VBUS / Cur  : ${VBUS_MV} mV / ${IBUS_MA} mA (online=${ONL}, health=${HLT})"
+    echo "  Battery (FG)    : ${SOC}% | VBAT=${VBAT_MV} mV | IBAT=${IBAT_MA} mA | Temp=$(fmt_c "$BTEMP_MC")"
+    echo "  System Rail VPH : ${VPH_MV} mV"
+    echo "  USB Input       : ${VBUS_MV} mV / ${IBUS_MA} mA (type=${UTYPE:-Unknown}, online=${ONL}, health=${HLT})"
     echo "  Input Cur Limit : ${ICL} mA"
     echo "  Float Cap       : ${FV} mV"
-    echo "  PMIC Temp       : pm660l=$((T0/1000)).$(((T0%1000)/100))C | pm660=$((T1/1000)).$(((T1%1000)/100))C"
-    echo "  Hardware Regs   : $RAW"
+    echo "  PMIC Temp       : pm660l=$(fmt_c "$T_PM660L") | pm660=$(fmt_c "$T_PM660")"
+    echo "  Charger Regs    : $RAW"
+    echo "  Fuel Gauge Regs : $FG_RAW"
 }
 
 case "${1:-status}" in
@@ -78,7 +110,7 @@ case "${1:-status}" in
     discharge)
         echo 0 > "$K/charging_enable"
         echo 1 > "$K/usbin_suspend"
-        echo "USB input suspended (running on battery to lower SoC). Run 'x23-charge bypass' to restore USB."
+        echo "USB input suspended (running on battery; x23-battery-guard auto-restores passthrough at <=60% or <=3820 mV)."
         show_status
         ;;
     float)

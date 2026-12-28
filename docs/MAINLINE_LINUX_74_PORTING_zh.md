@@ -11,11 +11,11 @@
 | :--- | :--- | :--- |
 | **SoC / 8 核 CPU 调频** | ✅ 正常 | 高通 SDM670（6×小核 `0.30–1.71 GHz` + 2×大核 `0.30–2.00 GHz`），`qcom-cpufreq-hw` + `icc-osm-l3`，`schedutil` 调度 |
 | **内存** | ✅ 正常 | 8 GB 物理内存，系统可用 **`7.4 GB`**，开机仅占 ~110 MB（剩余 **> 7.0 GB**） |
-| **128 GB UFS 2.1 闪存** | ✅ 正常 | 三星 `KM8V7001JM-B810`（1-lane），`ufshcd-qcom` + `phy-qcom-qmp-ufs`，实测顺序写入 **~135–144 MB/s**；`/`（`sda7` `4.9 GB`）+ `/srv`（`sda16` `109.0 GB`） |
+| **128 GB UFS 2.1 闪存** | ✅ 正常 | 三星 `KM8V7001JM-B810`（1-lane），修复 `ufs-qcom.c` 后解锁 **`HS-G3`**，`/srv` `O_DIRECT` 顺序读 **`423.3 MB/s`**、顺序写 **`173.9 MB/s`**；`/`（`sda7` `4.9 GB`）+ `/srv`（`sda16` `109.0 GB`） |
 | **USB 网卡 + 串口双通道** | ✅ 正常 | `a600000.dwc3` + ConfigFS IAD 复合设备：Windows 11 原生免驱同时识别 **`UsbNcm Host Device`**（`172.16.42.1` SSH，`1–2 ms` 延迟）与 **`USB 串行设备 (COMx)`**（`/dev/ttyGS0` `115200 8N1` 登录终端） |
 | **WCN3990 双频 Wi-Fi** | ✅ 正常 | `remoteproc@4080000`（`qcom_q6v5_mss`）+ 内核 `qcom_pd_mapper` + 只读 `rmtfs -P -r` + `tqftpserv` + `ath10k_snoc`（启用 `qcom,snoc-host-cap-8bit-quirk`），实测支持 2.4G/5G 扫描与硬件加密 |
 | **原生容器引擎 Docker** | ✅ 正常 | Docker `29.10.2` + Compose `5.8.1`，`overlay2`、`cgroups v2`、`nftables`、`seccomp`，数据根目录 `/srv/docker` |
-| **充电与电源管理** | ✅ 正常 | `pm660_charger`（`qcom-smbx-charger`）+ `qcom-spmi-rradc` 正常上报充电状态与电压电流；`tsens` / `pm660-thermal` 温控正常（待机 36–37°C） |
+| **充电直通 / 电量计 / 温控** | ✅ 正常 | `x23_pm660_ctrl.ko` 实现 **PM660 SMB2 硬件直通供电 + FG Gen3 真实电量计**（无感直读 `SoC%` / `VBAT` / `IBAT` / 电池温度）+ `pm660-rradc` 真实 USB 输入；18 路 `tsens` + PMIC 温控与 CPUFreq 降频联动（待机 **29–30°C**，整机待机功耗 **<0.9 W**） |
 | **OLED 屏幕防烧屏** | ✅ 正常 | `simple-framebuffer@9c000000` 可输出早期控制台，开机脚本自动刷黑 `/dev/fb0`（AMOLED 全像素熄灭，降低功耗且防烧屏） |
 | **蓝牙 / 相机 / 基带通话 / 音频** | ⏭️ 刻意省略 | 本次面向极致性能无头服务器，刻意不加载无关外设驱动以保持零额外开销 |
 
@@ -177,16 +177,24 @@ mainline-linux-7.4/
 
 面向长期插电、无人值守运行的小服务器场景，补充实现了以下硬件级与系统级增强（全部源码位于 [`mainline-linux-7.4/modules/x23_pm660_ctrl/`](../mainline-linux-7.4/modules/x23_pm660_ctrl/) 与 [`mainline-linux-7.4/alpine/`](../mainline-linux-7.4/alpine/)）：
 
-### 5.1 PM660 硬件充电直通（旁路供电，防 7×24 鼓包）
+### 5.1 PM660 硬件充电直通 + FG Gen3 真实硬件电量计（防鼓包且防饿死）
 
-- **硬件机制**：vivo X23 搭载高通 PM660（SMB2）充电芯片，实测 `CHGR_CFG2 (0x1051)` 的 `CHG_EN_SRC_BIT = 0`（允许软件命令控制）。通过内核模块 [`x23_pm660_ctrl.ko`](../mainline-linux-7.4/modules/x23_pm660_ctrl/x23_pm660_ctrl.c) 在 `/sys/kernel/x23_pm660/` 暴露安全可控的 sysfs 接口：
-  - `charging_enable`（写 `0` 清除 `0x1042` 充电位，同时保持 `0x1340` USB 输入导通 → **USB 经 PM660 开关电源直接给主板 `VPH_PWR` 供电，电芯 0 mA 停充**，断电瞬间仍无缝切回电池充当内置 UPS）
-  - `float_voltage_mv`（`3600..4400 mV`，按 `7.5 mV` 硬件步进写入 `0x1070`，默认锁在 `3950 mV` ≈ 60%–65% 黄金健康电量）
-  - `input_current_ma`（`300..2000 mA`，写入 `0x1370` + `0x1366`，识别到 `DCP/CDP` 墙充自动拉至 `1500 mA`，接电脑 `SDP` 保持安全 `500 mA`）
-  - `usbin_suspend`（临时断开 USB 输入以主动放电降电）
-- **工具与守护**：
-  - `x23-charge {status|bypass|on|full|discharge|float <mV>|limit <mA>}`：一键切换直通/充电/查看电压电流温度。
-  - `x23-battery-guard`：开机自启的 7×24 防鼓包守护进程，自动将电芯维持在 `3.76 V – 3.96 V` 健康区间并长期锁在硬件直通供电模式。
+- **硬件直通机制**：vivo X23 搭载高通 PM660（SMB2）充电芯片，采用标准 Power-Path 架构（`USB 5V → Buck → VPH_PWR 主板母线 ←[BATFET]→ 电池`），实测 `CHGR_CFG2 (0x1051)` 的 `CHG_EN_SRC_BIT = 0`（允许软件命令控制）。通过内核模块 [`x23_pm660_ctrl.ko`](../mainline-linux-7.4/modules/x23_pm660_ctrl/x23_pm660_ctrl.c) 在 `/sys/kernel/x23_pm660/` 暴露安全可控的 sysfs 接口：
+  - `charging_enable`（写 `0` 清除 `0x1042` 充电位，同时保持 `0x1340` USB 输入导通 → **USB 经 PM660 降压电路直接给主板 `VPH_PWR` 供电，BATFET 隔离电芯 0 mA 停充**，停电或峰值超限时硬件微秒级切回电池无缝充当内置 UPS）
+  - `float_voltage_mv`（`3600..4400 mV`，按 `7.5 mV` 硬件步进写入 `0x1070`，默认锁在 `3950 mV` / 实效 `3945 mV`，硬件层面永不充过高压区）
+  - `input_current_ma`（`300..2000 mA`，写入 `0x1370` + `0x1366`，识别到 `DCP/CDP` 独立充电头自动拉至 `1500 mA`，接电脑 `SDP` 保持安全 `500 mA`）
+  - `usbin_suspend`（临时断开 USB 输入以主动放电把满电电池降到最佳存放区间，不断网、不影响 USB 网卡与 Wi-Fi）
+- **关键实测发现：`VPH_PWR` 遮蔽问题与 PM660 Fuel Gauge Gen3 接入**：
+  - 实测发现：硬件直通模式下，PM660 USB 降压模块会把主板母线 **`VPH_PWR` 固定稳在 `~4360 mV`**（1 秒瞬时断充实测：`VPH_PWR` 立刻跌至真实电池电压 **`4223 mV`**，压差 138 mV 且电池零充电，恰恰反证硬件直通 100% 隔离生效），因此单纯读取 `VPH_PWR` 会误以为电池一直满电，也看不透直通时被隔离的电芯真实状态。
+  - 解决方案：从原厂 `dtbo_13.dts` 确认 PM660 内置标准 **`qcom,fg-gen3`** 电量计，且与充电器共用同一颗 `pmic@0`（USID 0）SPMI `regmap`。在 `x23_pm660_ctrl.ko` 中以纯只读方式接入两个外设：
+    - `fg-batt-soc@4000`（`perph 0x0d/0x10`）：`0x4009` Monotonic SoC（`val * 100 / 255`）→ 暴露 `battery_soc`；
+    - `fg-batt-info@4100`（`perph 0x0d/0x11`）：`0x41A0` 16-bit `VBATT`（`122070 nV/LSB`）、`0x41A2` 16-bit 有符号 `IBATT`（`488281 nA/LSB`，取负统一为正=充电/负=放电）、`0x4150` **12-bit** `BATT_TEMP`（`0.25 K/LSB`，注意需用 `0x0fff` 掩码，若误用 10-bit `0x3ff` 会切掉 `0x04b0 = 1200 → 26.85°C` 的 bit10！）→ 暴露 `battery_voltage_mv`、`battery_current_ma`、`battery_temp_mc` 与 `fg_status`。
+  - 真机验证：直通态实时读得 `VBAT=4242 mV`、`IBAT≈+5 mA`（零充放静默）、`Temp=26.8°C`，`x23-charge discharge` 放电态实时读得 `VBAT=4172 mV`、`IBAT=-208 mA`（整机待机总功耗 **< 0.9 W**），同时 `x23-charge` 从 `pm660-rradc` 直接算出真实 USB 输入（`4941 mV / 55 mA`）。
+- **防鼓包 + 防饿死双阈值守护策略（`x23-battery-guard`）**：
+  - `x23-charge {status|bypass|on|full|discharge|float <mV>|limit <mA>}`：一键切换模式并查看真实电池与充电寄存器。
+  - `x23-battery-guard`（每 60 秒轮询真实 `SOC%` + `VBAT`）：
+    - **主动降电目标**：执行 `x23-charge discharge` 把满电电池放下来时，降至 **`≤ 60%`**（或 **`VBAT ≤ 3820 mV`**）自动恢复 USB 供电并锁死纯硬件直通；
+    - **长期防饿死回血**：平时在 `46%–60%` 区间零充放锁死直通；若数月静态自放电跌至 **`≤ 45%`**（或 **`VBAT ≤ 3750 mV`**），自动短暂补电至 **`≥ 60%`**（或 **`≥ 3935 mV`**，芯片浮充硬封顶 `3945 mV`）后立即重新锁回纯直通——既防满电鼓包，又永不饿死电芯。
 
 ### 5.2 AMOLED 面板真·物理熄屏与电源键监听
 
@@ -199,7 +207,7 @@ mainline-linux-7.4/
 
 1. **USB 网卡免配静态 IP（即插即用 DHCP）**：安装 `dnsmasq` 并严格限定仅监听 `usb0`（`port=0` 禁用 DNS、`dhcp-option=3` 与 `dhcp-option=6` 留空），插任意 Windows / Linux / macOS 电脑自动分配 `172.16.42.10..50` 且**绝不劫持宿主机默认网关与 DNS**。
 2. **2 GB LZ4 ZRAM 内存压缩交换区**：启用内核内置 `/dev/zram0`（[`15-zram.start`](../mainline-linux-7.4/alpine/15-zram.start)），防止 Docker 突发内存峰值触发 OOM，同时零 UFS 写入磨损。
-3. **只读 `rtc0` 断网时钟兜底**：启用 OpenRC `swclock` 服务 + 每小时定时同步阿里云 NTP 并刷新时间戳，断网冷重启也不再回到 1970 年。
+3. **只读 `rtc0` 与 `chrony` 毫秒级平滑校时**：启用 OpenRC `swclock` 作为断网兜底，并安装 **`chrony` + `tzdata`**（[`chrony.conf`](../mainline-linux-7.4/alpine/chrony.conf)，`Asia/Shanghai` 时区、接入阿里云/腾讯云/`cn.pool.ntp.org`、启用 `makestep 1.0 5` 与 `cmdport 0`），Wi-Fi 连上后几秒内即锁定亚微秒级精度（替代早期每小时一次的 `ntpd` cron）。
 4. **长跑日志防爆盘与 UFS TRIM**：`rmtfs`/`tqftpserv` 静默输出，每日自动截断超过 5 MB 的 `docker.log`/`wpa.log`，每周对 `/` 和 `/srv` 执行 `fstrim` 保持 UFS 2.1 持久写速。
 5. **一站式健康总览面板**：安装 [`x23-status`](../mainline-linux-7.4/alpine/x23-status) 并在 SSH / 串口登录时自动展示内核、CPU 频率、温控、内存/ZRAM、UFS 存储、直通供电状态、熄屏状态、双网卡与 Docker 运行概况。
 

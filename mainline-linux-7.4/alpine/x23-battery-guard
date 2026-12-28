@@ -1,16 +1,47 @@
 #!/bin/sh
 # 24/7 Anti-Swelling Battery Guard for vivo X23 Linux Server
-# Keeps battery in healthy ~50%-65% window (3.78V - 3.98V) using PM660 Hardware Passthrough!
+# Monitors true SOC% & VBAT from PM660 FG Gen3:
+#   - Locks into PM660 Hardware Passthrough (charging_enable=0, float cap 3945 mV)
+#   - Manual discharge ('x23-charge discharge') auto-stops at <=60% (or <=3820 mV)
+#   - Anti-starvation top-up: if self-discharge drops to <=45% (or <=3750 mV),
+#     gently tops up back to 60% (or 3935 mV) then re-locks into pure passthrough.
 K=/sys/kernel/x23_pm660
 PSY=/sys/class/power_supply/pm660-charger
 IIO0=/sys/bus/iio/devices/iio:device0
 
 [ -d "$K" ] || modprobe x23_pm660_ctrl 2>/dev/null || exit 0
 
-# Initial safe passthrough + 3950 mV hardware float cap
-echo 0 > "$K/usbin_suspend" 2>/dev/null || true
+# Only enforce initial passthrough if not already intentionally discharging
+CUR_SUSP=$(cat "$K/usbin_suspend" 2>/dev/null || echo 0)
 echo 3950 > "$K/float_voltage_mv" 2>/dev/null || true
 echo 0 > "$K/charging_enable" 2>/dev/null || true
+if [ "$CUR_SUSP" != "1" ]; then
+    echo 0 > "$K/usbin_suspend" 2>/dev/null || true
+fi
+
+read_vbat_mv() {
+    if [ -r "$K/battery_voltage_mv" ]; then
+        v=$(cat "$K/battery_voltage_mv" 2>/dev/null || true)
+        case "$v" in
+            ''|*[!0-9]*) ;;
+            *) echo "$v"; return ;;
+        esac
+    fi
+    vph=$(cat "$IIO0/in_voltage_vph_pwr_input" 2>/dev/null || echo 3900000)
+    echo $((vph / 1000))
+}
+
+read_soc() {
+    if [ -r "$K/battery_soc" ]; then
+        s=$(cat "$K/battery_soc" 2>/dev/null || true)
+        case "$s" in
+            ''|*[!0-9]*) echo -1 ;;
+            *) echo "$s" ;;
+        esac
+    else
+        echo -1
+    fi
+}
 
 # Raise USB input limit automatically when on DCP/CDP wall charger (1500mA), keep 500mA on PC SDP
 adjust_icl() {
@@ -27,27 +58,34 @@ adjust_icl() {
 
 while true; do
     if [ -d "$K" ]; then
-        VPH_UV=$(cat "$IIO0/in_voltage_vph_pwr_input" 2>/dev/null || echo 3900000)
-        VPH_MV=$((VPH_UV / 1000))
+        VBAT_MV=$(read_vbat_mv)
+        SOC=$(read_soc)
         ONL=$(cat "$PSY/online" 2>/dev/null || echo 0)
         SUSP=$(cat "$K/usbin_suspend" 2>/dev/null || echo 0)
         CE=$(cat "$K/charging_enable" 2>/dev/null || echo 0)
 
-        # Hard safety floor: NEVER let battery drain low if USB was manually suspended
-        if [ "$SUSP" = "1" ] && [ "$VPH_MV" -le 3780 ]; then
-            echo 0 > "$K/usbin_suspend" 2>/dev/null || true
-            echo 0 > "$K/charging_enable" 2>/dev/null || true
+        # Auto-stop manual discharge once battery reaches target 60% (or VBAT <= 3820 mV safety floor)
+        if [ "$SUSP" = "1" ]; then
+            if { [ "$SOC" -ge 0 ] && [ "$SOC" -le 60 ]; } || [ "$VBAT_MV" -le 3820 ]; then
+                echo 0 > "$K/usbin_suspend" 2>/dev/null || true
+                echo 0 > "$K/charging_enable" 2>/dev/null || true
+                echo 3950 > "$K/float_voltage_mv" 2>/dev/null || true
+            fi
         fi
 
         if [ "$ONL" = "1" ] && [ "$SUSP" = "0" ]; then
             adjust_icl
             echo 3950 > "$K/float_voltage_mv" 2>/dev/null || true
-            if [ "$VPH_MV" -le 3760 ] && [ "$CE" = "0" ]; then
-                # Top up gently toward 3950 mV
-                echo 1 > "$K/charging_enable" 2>/dev/null || true
-            elif [ "$VPH_MV" -ge 3960 ] && [ "$CE" = "1" ]; then
-                # Reached healthy ~60-65% window -> lock into hardware passthrough!
-                echo 0 > "$K/charging_enable" 2>/dev/null || true
+            if [ "$CE" = "0" ]; then
+                # Anti-starvation: gently top up if self-discharge reaches <=45% or <=3750 mV
+                if { [ "$SOC" -ge 0 ] && [ "$SOC" -le 45 ]; } || [ "$VBAT_MV" -le 3750 ]; then
+                    echo 1 > "$K/charging_enable" 2>/dev/null || true
+                fi
+            elif [ "$CE" = "1" ]; then
+                # Reached 60% target (or 3935 mV) -> lock back into pure hardware passthrough
+                if { [ "$SOC" -ge 60 ]; } || [ "$VBAT_MV" -ge 3935 ]; then
+                    echo 0 > "$K/charging_enable" 2>/dev/null || true
+                fi
             fi
         fi
     fi

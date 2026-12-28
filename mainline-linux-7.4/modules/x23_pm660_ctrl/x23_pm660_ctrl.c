@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * vivo X23 (PM660 SMB2) Hardware Charging Passthrough & Battery Protection Control
+ * vivo X23 (PM660 SMB2 + FG Gen3) Hardware Charging Passthrough & Battery Telemetry
  *
- * Exposes safe sysfs controls under /sys/kernel/x23_pm660/:
- *   - charging_enable  (0 = hardware passthrough/bypass, 1 = normal charging)
- *   - usbin_suspend    (0 = USB power active, 1 = suspend USB / discharge battery)
- *   - float_voltage_mv (3600..4400 mV, hardware float voltage cap in 7.5 mV steps)
- *   - input_current_ma (300..2000 mA, USB input current limit in 25 mA steps)
- *   - status           (decoded PM660 SMB2 status registers)
+ * Exposes safe sysfs controls & read-only Fuel Gauge telemetry under /sys/kernel/x23_pm660/:
+ *   - charging_enable     (0 = hardware passthrough/bypass, 1 = normal charging)
+ *   - usbin_suspend       (0 = USB power active, 1 = suspend USB / discharge battery)
+ *   - float_voltage_mv    (3600..4400 mV, hardware float voltage cap in 7.5 mV steps)
+ *   - input_current_ma    (300..2000 mA, USB input current limit in 25 mA steps)
+ *   - status              (decoded PM660 SMB2 status registers)
+ *   - battery_voltage_mv  (RO, true VBAT from PM660 FG Gen3 @ 0x41A0)
+ *   - battery_current_ma  (RO, true IBAT from PM660 FG Gen3 @ 0x41A2)
+ *   - battery_soc         (RO, monotonic SoC % from PM660 FG Gen3 @ 0x4009)
+ *   - battery_temp_mc     (RO, battery temperature in mC from PM660 FG Gen3 @ 0x4150)
+ *   - fg_status           (RO, decoded + raw PM660 FG Gen3 registers)
  */
 #include <linux/device.h>
 #include <linux/kobject.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -29,6 +35,20 @@
 #define REG_USBIN_CURRENT_LIMIT_CFG	(PM660_CHGR_BASE + 0x370)
 #define REG_ICL_STATUS			(PM660_CHGR_BASE + 0x607)
 
+/* PM660 Fuel Gauge Gen3 peripherals (USID 0, verified in stock dtbo_13.dts) */
+#define PM660_FG_BATT_SOC_BASE		0x4000
+#define REG_FG_SOC_PERPH_TYPE		(PM660_FG_BATT_SOC_BASE + 0x04)
+#define REG_FG_SOC_PERPH_SUBTYPE	(PM660_FG_BATT_SOC_BASE + 0x05)
+#define REG_FG_MONOTONIC_SOC		(PM660_FG_BATT_SOC_BASE + 0x09)
+#define REG_FG_BATTERY_SOC		(PM660_FG_BATT_SOC_BASE + 0x0A)
+
+#define PM660_FG_BATT_INFO_BASE		0x4100
+#define REG_FG_INFO_PERPH_TYPE		(PM660_FG_BATT_INFO_BASE + 0x04)
+#define REG_FG_INFO_PERPH_SUBTYPE	(PM660_FG_BATT_INFO_BASE + 0x05)
+#define REG_FG_BATT_TEMP_LSB		(PM660_FG_BATT_INFO_BASE + 0x50)
+#define REG_FG_VBATT_LSB		(PM660_FG_BATT_INFO_BASE + 0xA0)
+#define REG_FG_IBATT_LSB		(PM660_FG_BATT_INFO_BASE + 0xA2)
+
 #define CHARGING_ENABLE_BIT		BIT(0)
 #define CHG_EN_SRC_BIT			BIT(7)
 #define USBIN_SUSPEND_BIT		BIT(0)
@@ -40,6 +60,10 @@
 #define FV_MAX_RAW			0x7A /* 4402.5 mV */
 #define ICL_STEP_MA			25
 
+/* FG Gen3 LSB scales: VBATT = 1e6/8192 uV, IBATT = 4e6/8192 uA, TEMP = 0.25 K */
+#define FG_VBATT_NV_PER_LSB		122070ULL
+#define FG_IBATT_NA_PER_LSB		488281LL
+
 static struct platform_device *chg_pdev;
 static struct regmap *pm660_regmap;
 static struct kobject *x23_kobj;
@@ -48,6 +72,17 @@ static const char * const chg_states[] = {
 	"Trickle", "Pre-charge", "Fast-charge", "Full-on",
 	"Taper", "Terminate", "Inhibit", "Disabled"
 };
+
+static int fg_read_u16_le(unsigned int reg, u16 *out)
+{
+	u8 buf[2] = { 0, 0 };
+	int ret = regmap_bulk_read(pm660_regmap, reg, buf, 2);
+
+	if (ret)
+		return ret;
+	*out = (u16)buf[0] | ((u16)buf[1] << 8);
+	return 0;
+}
 
 static ssize_t charging_enable_show(struct kobject *kobj,
 				    struct kobj_attribute *attr, char *buf)
@@ -205,11 +240,98 @@ static ssize_t status_show(struct kobject *kobj,
 		st1, st2, cmd, fv, susp);
 }
 
+static ssize_t battery_voltage_mv_show(struct kobject *kobj,
+				       struct kobj_attribute *attr, char *buf)
+{
+	u16 raw = 0;
+	int ret = fg_read_u16_le(REG_FG_VBATT_LSB, &raw);
+	u64 mv;
+
+	if (ret)
+		return ret;
+	mv = div_u64((u64)raw * FG_VBATT_NV_PER_LSB + 500000ULL, 1000000ULL);
+	return sysfs_emit(buf, "%llu\n", mv);
+}
+
+static ssize_t battery_current_ma_show(struct kobject *kobj,
+				       struct kobj_attribute *attr, char *buf)
+{
+	u16 raw_u = 0;
+	s16 raw_s;
+	int ret = fg_read_u16_le(REG_FG_IBATT_LSB, &raw_u);
+	s64 ma;
+
+	if (ret)
+		return ret;
+	raw_s = (s16)raw_u;
+	ma = div_s64(-(s64)raw_s * FG_IBATT_NA_PER_LSB, 1000000LL);
+	return sysfs_emit(buf, "%lld\n", ma);
+}
+
+static ssize_t battery_soc_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	unsigned int val = 0;
+	int ret = regmap_read(pm660_regmap, REG_FG_MONOTONIC_SOC, &val);
+
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", DIV_ROUND_CLOSEST((val & 0xff) * 100, 255));
+}
+
+static ssize_t battery_temp_mc_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	u16 raw = 0;
+	int ret = fg_read_u16_le(REG_FG_BATT_TEMP_LSB, &raw);
+	int mc;
+
+	if (ret)
+		return ret;
+	mc = (int)(raw & 0x0fff) * 250 - 273150;
+	return sysfs_emit(buf, "%d\n", mc);
+}
+
+static ssize_t fg_status_show(struct kobject *kobj,
+			      struct kobj_attribute *attr, char *buf)
+{
+	unsigned int pt0 = 0, ps0 = 0, pt1 = 0, ps1 = 0, msoc = 0, bsoc = 0;
+	u16 vb_raw = 0, ib_raw = 0, tp_raw = 0;
+	u64 vb_mv;
+	s64 ib_ma;
+	int tp_mc;
+
+	regmap_read(pm660_regmap, REG_FG_SOC_PERPH_TYPE, &pt0);
+	regmap_read(pm660_regmap, REG_FG_SOC_PERPH_SUBTYPE, &ps0);
+	regmap_read(pm660_regmap, REG_FG_INFO_PERPH_TYPE, &pt1);
+	regmap_read(pm660_regmap, REG_FG_INFO_PERPH_SUBTYPE, &ps1);
+	regmap_read(pm660_regmap, REG_FG_MONOTONIC_SOC, &msoc);
+	regmap_read(pm660_regmap, REG_FG_BATTERY_SOC, &bsoc);
+	fg_read_u16_le(REG_FG_VBATT_LSB, &vb_raw);
+	fg_read_u16_le(REG_FG_IBATT_LSB, &ib_raw);
+	fg_read_u16_le(REG_FG_BATT_TEMP_LSB, &tp_raw);
+
+	vb_mv = div_u64((u64)vb_raw * FG_VBATT_NV_PER_LSB + 500000ULL, 1000000ULL);
+	ib_ma = div_s64(-(s64)(s16)ib_raw * FG_IBATT_NA_PER_LSB, 1000000LL);
+	tp_mc = (int)(tp_raw & 0x0fff) * 250 - 273150;
+
+	return sysfs_emit(buf,
+		"soc=%u%% vbat_mv=%llu ibat_ma=%lld temp_mc=%d raw(soc_id=0x%02x/0x%02x info_id=0x%02x/0x%02x msoc=0x%02x bsoc=0x%02x vb=0x%04x ib=0x%04x tp=0x%04x)\n",
+		DIV_ROUND_CLOSEST((msoc & 0xff) * 100, 255),
+		vb_mv, ib_ma, tp_mc,
+		pt0, ps0, pt1, ps1, msoc, bsoc, vb_raw, ib_raw, tp_raw);
+}
+
 static struct kobj_attribute attr_charging_enable = __ATTR_RW(charging_enable);
 static struct kobj_attribute attr_usbin_suspend = __ATTR_RW(usbin_suspend);
 static struct kobj_attribute attr_float_voltage_mv = __ATTR_RW(float_voltage_mv);
 static struct kobj_attribute attr_input_current_ma = __ATTR_RW(input_current_ma);
 static struct kobj_attribute attr_status = __ATTR_RO(status);
+static struct kobj_attribute attr_battery_voltage_mv = __ATTR_RO(battery_voltage_mv);
+static struct kobj_attribute attr_battery_current_ma = __ATTR_RO(battery_current_ma);
+static struct kobj_attribute attr_battery_soc = __ATTR_RO(battery_soc);
+static struct kobj_attribute attr_battery_temp_mc = __ATTR_RO(battery_temp_mc);
+static struct kobj_attribute attr_fg_status = __ATTR_RO(fg_status);
 
 static struct attribute *x23_attrs[] = {
 	&attr_charging_enable.attr,
@@ -217,6 +339,11 @@ static struct attribute *x23_attrs[] = {
 	&attr_float_voltage_mv.attr,
 	&attr_input_current_ma.attr,
 	&attr_status.attr,
+	&attr_battery_voltage_mv.attr,
+	&attr_battery_current_ma.attr,
+	&attr_battery_soc.attr,
+	&attr_battery_temp_mc.attr,
+	&attr_fg_status.attr,
 	NULL,
 };
 
@@ -264,7 +391,7 @@ static int __init x23_pm660_ctrl_init(void)
 		return ret;
 	}
 
-	pr_info("x23_pm660_ctrl: loaded (/sys/kernel/x23_pm660/)\n");
+	pr_info("x23_pm660_ctrl: loaded (/sys/kernel/x23_pm660/) with FG Gen3 telemetry\n");
 	return 0;
 }
 
@@ -279,4 +406,4 @@ module_init(x23_pm660_ctrl_init);
 module_exit(x23_pm660_ctrl_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("vivo X23 PM660 SMB2 Hardware Passthrough & Battery Protection");
+MODULE_DESCRIPTION("vivo X23 PM660 SMB2 Hardware Passthrough and FG Gen3 Telemetry");

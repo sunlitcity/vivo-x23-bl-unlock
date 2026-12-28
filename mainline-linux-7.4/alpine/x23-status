@@ -6,9 +6,17 @@ tz_read() {
     echo 0
 }
 fmt_c() {
-    echo "$(($1/1000)).$((($1%1000)/100))C"
+    v="$1"
+    if [ "$v" -lt 0 ]; then
+        av=$((-v))
+        echo "-$((av/1000)).$(((av%1000)/100))C"
+    else
+        echo "$((v/1000)).$(((v%1000)/100))C"
+    fi
 }
 
+K=/sys/kernel/x23_pm660
+PSY=/sys/class/power_supply/pm660-charger
 UP=$(uptime | sed 's/^ *//')
 C0=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null || echo 0)
 C6=$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq 2>/dev/null || echo 0)
@@ -17,9 +25,14 @@ T_LIT=$(tz_read cpu0-silver-thermal)
 T_DDR=$(tz_read ddr-thermal)
 T_WLAN=$(tz_read wlan-thermal)
 T_PMIC=$(tz_read pm660-thermal)
-VPH=$(cat /sys/bus/iio/devices/iio:device0/in_voltage_vph_pwr_input 2>/dev/null || echo 0)
-CE=$(cat /sys/kernel/x23_pm660/charging_enable 2>/dev/null || echo "?")
-FV=$(cat /sys/kernel/x23_pm660/float_voltage_mv 2>/dev/null || echo "?")
+CE=$(cat "$K/charging_enable" 2>/dev/null || echo "?")
+US=$(cat "$K/usbin_suspend" 2>/dev/null || echo "0")
+FV=$(cat "$K/float_voltage_mv" 2>/dev/null || echo "?")
+ONL=$(cat "$PSY/online" 2>/dev/null || echo "0")
+SOC=$(cat "$K/battery_soc" 2>/dev/null || echo "?")
+VBAT=$(cat "$K/battery_voltage_mv" 2>/dev/null || echo "0")
+IBAT=$(cat "$K/battery_current_ma" 2>/dev/null || echo "0")
+BTEMP=$(cat "$K/battery_temp_mc" 2>/dev/null || echo "0")
 USB_IP=$(ip -4 -o addr show usb0 2>/dev/null | awk '{print $4}')
 WLAN_IP=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}')
 WIFI_SSID=$(iw dev wlan0 link 2>/dev/null | awk '/SSID:/{$1=""; sub(/^ /,""); print}')
@@ -37,10 +50,13 @@ echo "  CPU     : 8 cores (Little $((C0/1000)) MHz / Big $((C6/1000)) MHz)"
 echo "  Temp    : Big=$(fmt_c $T_BIG) | Little=$(fmt_c $T_LIT) | DDR=$(fmt_c $T_DDR) | WiFi=$(fmt_c $T_WLAN) | PMIC=$(fmt_c $T_PMIC)"
 echo "  Memory  : $(free -h | awk '/Mem:/{print $3" / "$2" (avail "$7")"}') | ZRAM: $(free -h | awk '/Swap:/{print $3" / "$2}')"
 echo "  Storage : / $(df -h / | awk 'NR==2{print $3"/"$2" ("$5")"}') | /srv $(df -h /srv | awk 'NR==2{print $3"/"$2" ("$5")"}') (UFS 2.1 HS-G3)"
-if [ "$CE" = "0" ]; then
-    echo "  Power   : HARDWARE PASSTHROUGH (Bypass, VPH=$((VPH/1000)) mV, Cap=${FV} mV)"
+BATT_INFO="Batt ${SOC}% ${VBAT}mV ${IBAT}mA $(fmt_c $BTEMP) | Cap ${FV}mV"
+if [ "$ONL" = "0" ] || [ "$US" = "1" ]; then
+    echo "  Power   : BATTERY DISCHARGING (${BATT_INFO})"
+elif [ "$CE" = "0" ]; then
+    echo "  Power   : HARDWARE PASSTHROUGH (${BATT_INFO})"
 else
-    echo "  Power   : CHARGING (VPH=$((VPH/1000)) mV, Cap=${FV} mV)"
+    echo "  Power   : CHARGING (${BATT_INFO})"
 fi
 echo "  Screen  : $(/usr/local/bin/x23-screen status 2>/dev/null | sed 's/^AMOLED Screen: //')"
 if [ -n "$WIFI_SSID" ]; then
