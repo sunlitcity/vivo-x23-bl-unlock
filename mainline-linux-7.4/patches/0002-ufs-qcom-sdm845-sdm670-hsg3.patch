@@ -1,0 +1,27 @@
+From: sunlitcity <sunlitcity@users.noreply.github.com>
+Subject: [PATCH] scsi: ufs: qcom: map 150 MHz core_clk_unipro to HS-G3 on pre-v4 controllers (SDM845/SDM670)
+
+On SDM845/SDM670 (ufs-qcom hw_ver.major < 0x4), the maximum core_clk_unipro
+frequency is 150 MHz, which is used for HS-G3 operation. Newer controllers
+(hw_ver >= 4) introduced 201.5 MHz for HS-G3 and moved 150 MHz to HS-G2.
+Mapping 150 MHz unconditionally to UFS_HS_G2 silently caps SDM845/SDM670 UFS
+devices to HS-G2 (~215 MB/s) instead of HS-G3 (~423+ MB/s on 1-lane UFS 2.1).
+
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -2534,6 +2534,7 @@ static unsigned long ufs_qcom_opp_freq_to_clk_freq(struct ufs_hba *hba,
+ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
+ {
++	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	u32 gear = UFS_HS_DONT_CHANGE;
+ 	unsigned long unipro_freq;
+ 
+@@ -2552,6 +2553,9 @@ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
+ 		gear = UFS_HS_G3;
+ 		break;
+ 	case 150000000:
++		gear = (host->hw_ver.major < 0x4) ? UFS_HS_G3 : UFS_HS_G2;
++		break;
+ 	case 100000000:
+ 		gear = UFS_HS_G2;
+ 		break;

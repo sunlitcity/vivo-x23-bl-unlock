@@ -1,18 +1,31 @@
 #!/bin/sh
-UP=$(uptime | sed "s/^ *//")
+tz_read() {
+    for z in /sys/class/thermal/thermal_zone*; do
+        [ "$(cat "$z/type" 2>/dev/null)" = "$1" ] && { cat "$z/temp" 2>/dev/null; return; }
+    done
+    echo 0
+}
+fmt_c() {
+    echo "$(($1/1000)).$((($1%1000)/100))C"
+}
+
+UP=$(uptime | sed 's/^ *//')
 C0=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null || echo 0)
 C6=$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq 2>/dev/null || echo 0)
-T0=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
-T1=$(cat /sys/class/thermal/thermal_zone1/temp 2>/dev/null || echo 0)
+T_BIG=$(tz_read cpu6-gold-thermal)
+T_LIT=$(tz_read cpu0-silver-thermal)
+T_DDR=$(tz_read ddr-thermal)
+T_WLAN=$(tz_read wlan-thermal)
+T_PMIC=$(tz_read pm660-thermal)
 VPH=$(cat /sys/bus/iio/devices/iio:device0/in_voltage_vph_pwr_input 2>/dev/null || echo 0)
 CE=$(cat /sys/kernel/x23_pm660/charging_enable 2>/dev/null || echo "?")
 FV=$(cat /sys/kernel/x23_pm660/float_voltage_mv 2>/dev/null || echo "?")
-USB_IP=$(ip -4 -o addr show usb0 2>/dev/null | awk "{print \$4}")
-WLAN_IP=$(ip -4 -o addr show wlan0 2>/dev/null | awk "{print \$4}")
-WIFI_SSID=$(iw dev wlan0 link 2>/dev/null | awk "/SSID:/{\$1=\"\"; sub(/^ /,\"\"); print}")
-WIFI_FREQ=$(iw dev wlan0 link 2>/dev/null | awk "/freq:/{print int(\$2)}")
-WIFI_SIG=$(iw dev wlan0 link 2>/dev/null | awk "/signal:/{print \$2\" \"\$3}")
-DK_ST=$(rc-service docker status 2>/dev/null | awk "{print \$NF}")
+USB_IP=$(ip -4 -o addr show usb0 2>/dev/null | awk '{print $4}')
+WLAN_IP=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}')
+WIFI_SSID=$(iw dev wlan0 link 2>/dev/null | awk '/SSID:/{$1=""; sub(/^ /,""); print}')
+WIFI_FREQ=$(iw dev wlan0 link 2>/dev/null | awk '/freq:/{print int($2)}')
+WIFI_SIG=$(iw dev wlan0 link 2>/dev/null | awk '/signal:/{print $2" "$3}')
+DK_ST=$(rc-service docker status 2>/dev/null | awk '{print $NF}')
 DK_CNT=$(docker ps -q 2>/dev/null | wc -l)
 
 echo "========================================================"
@@ -21,15 +34,15 @@ echo "========================================================"
 echo "  Kernel  : $(uname -srm)"
 echo "  Uptime  : $UP"
 echo "  CPU     : 8 cores (Little $((C0/1000)) MHz / Big $((C6/1000)) MHz)"
-echo "  Temp    : pm660l=$((T0/1000)).$(((T0%1000)/100))C | pm660=$((T1/1000)).$(((T1%1000)/100))C"
-echo "  Memory  : $(free -h | awk "/Mem:/{print \$3\" / \"\$2\" (avail \"\$7\")\"}") | ZRAM: $(free -h | awk "/Swap:/{print \$3\" / \"\$2}")"
-echo "  Storage : / $(df -h / | awk "NR==2{print \$3\"/\"\$2\" (\"\$5\")\"}") | /srv $(df -h /srv | awk "NR==2{print \$3\"/\"\$2\" (\"\$5\")\"}")"
+echo "  Temp    : Big=$(fmt_c $T_BIG) | Little=$(fmt_c $T_LIT) | DDR=$(fmt_c $T_DDR) | WiFi=$(fmt_c $T_WLAN) | PMIC=$(fmt_c $T_PMIC)"
+echo "  Memory  : $(free -h | awk '/Mem:/{print $3" / "$2" (avail "$7")"}') | ZRAM: $(free -h | awk '/Swap:/{print $3" / "$2}')"
+echo "  Storage : / $(df -h / | awk 'NR==2{print $3"/"$2" ("$5")"}') | /srv $(df -h /srv | awk 'NR==2{print $3"/"$2" ("$5")"}') (UFS 2.1 HS-G3)"
 if [ "$CE" = "0" ]; then
     echo "  Power   : HARDWARE PASSTHROUGH (Bypass, VPH=$((VPH/1000)) mV, Cap=${FV} mV)"
 else
     echo "  Power   : CHARGING (VPH=$((VPH/1000)) mV, Cap=${FV} mV)"
 fi
-echo "  Screen  : $(/usr/local/bin/x23-screen status 2>/dev/null | sed "s/^AMOLED Screen: //")"
+echo "  Screen  : $(/usr/local/bin/x23-screen status 2>/dev/null | sed 's/^AMOLED Screen: //')"
 if [ -n "$WIFI_SSID" ]; then
     echo "  Wi-Fi   : ${WIFI_SSID} (${WIFI_FREQ} MHz, ${WIFI_SIG}) | ${WLAN_IP:-no-ip}"
 else
