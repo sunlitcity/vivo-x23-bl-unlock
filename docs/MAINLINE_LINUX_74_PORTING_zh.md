@@ -265,9 +265,15 @@ mainline-linux-7.4/
 - Linux 的 `qcom-cpufreq-hw` 驱动只能只读该表并写入档位索引（`0..9`），既无法修改 PLL 倍频也无法手动加压，因此 `1.71 GHz / 2.00 GHz` 是这颗 SDM670 的硬上限（无论原厂安卓内核还是主线 Linux 均如此）。
 - 服务器实战优化建议：低延迟负载可将 `scaling_governor` 切至 `performance` 消除调频爬坡延迟，关键单线程服务用 `taskset -c 6,7` 固定在大核，并配合被动铝片或小风扇保障长期满载不降频。
 
-### 7.3 已知待完善项：SoC 内部 `tsens` 软件温控节点
+### 7.3 UFS 2.1 解锁 HS-G3 满速与全套 18 路 `tsens` 核心温控（`v21` 已实机落地）
 
-内核已编译 `CONFIG_QCOM_TSENS=y`、`CONFIG_CPU_THERMAL=y`、`CONFIG_QCOM_LMH=m`，但主线 Linux 7.4 上游 `sdm670.dtsi` 尚未补齐 `tsens0`/`tsens1`/`lmh`/`thermal-zones` 设备树节点，因此目前 `/sys/class/thermal/` 仅显示两颗 PMIC 芯片温度（`pm660l-thermal` / `pm660-thermal`）。虽然高通底层固件（AOP/TZ）仍保留硬件过温关机兜底，日常轻中载无风险，但若需 7×24 全核满载编译或转码，后续建议从原厂 DTB 移植 `tsens`/`thermal-zones` 节点以获得完整的每核温度监控与平滑软件温控降频。
+1. **修复主线 Linux 7.4 `ufs-qcom.c` 将 SDM845/SDM670 误降档到 `HS_GEAR2` 的 Bug**：
+   - **根因**：`drivers/ufs/host/ufs-qcom.c` 中 `ufs_qcom_freq_to_gear_speed()` 将 `core_clk_unipro = 150 MHz` 无条件映射为 `UFS_HS_G2`（面向新款 `hw_ver >= 4` 平台），而 SDM670/SDM845 的最高 `core_clk_unipro` 就是 `150 MHz`，导致 1 通道 UFS 2.1 每次调频都被压死在 `HS_GEAR2`（直读仅 `200–215 MB/s`）。
+   - **修复**：应用 3 行补丁 [`0002-ufs-qcom-sdm845-sdm670-hsg3.patch`](../mainline-linux-7.4/patches/0002-ufs-qcom-sdm845-sdm670-hsg3.patch)（对 `host->hw_ver.major < 0x4` 将 `150 MHz` 映射回 `UFS_HS_G3`）。
+   - **实测提升**：活跃读写时 `power_info/gear` 正常切入 **`HS_GEAR3`（`200 MHz` / `HS_RATE_B`）**，`/srv` 绕过缓存顺序直读（`O_DIRECT`）从 `200.3 MB/s` 暴涨至 **`423.3 MB/s`（+111% / 2.11×）**，顺序直写 `173.9 MB/s`，4K 随机读写 `6,293 / 10,836 IOPS`（`24.6 / 42.3 MB/s`）。
+2. **接入 `tsens0`/`tsens1` 18 路全芯片温区与 `step_wise` 温控降频**：
+   - 从原厂 DTB 完整移植 `tsens0@c263000`（13 路）与 `tsens1@c265000`（8 路），在 [`sdm670-vivo-x23.dts`](../mainline-linux-7.4/dts/sdm670-vivo-x23.dts) 为 8 颗 CPU 核心启用 `#cooling-cells = <2>` 并配置全部 16 路 SoC 温区（6 小核 `85°C` / 2 大核 `82°C` 平滑 `step_wise` 降频、`110°C` 临界保护，加上 GPU/DDR/WLAN/Modem DSP/AOSS 实时温度）+ 2 路 PMIC 温区。
+   - 实机上线 `thermal_zone0..17` 与 `cooling_device0 (cpufreq-cpu0 0/8)`、`cooling_device1 (cpufreq-cpu6 0/9)`，待机大核/小核/DDR/Wi-Fi 实测 `29.5–31.4°C`，并已同步集成至 `x23-status` 实时仪表盘。
 
 ---
 

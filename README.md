@@ -165,7 +165,7 @@ vivo X23 解锁 BL 后，直接按常规 Treble 教程刷 GSI 会连续遇到多
 6. **WCN3990 双频 Wi-Fi 5 级打通**：补齐 `mss_pil`/`smp2p`/`aoss_qmp`/`pdc_reset`/`apss_shared` 节点，避开 TZ 冲突将 `rmtfs_mem` 放在空闲内存 `0x9b800000`，以**只读模式 `rmtfs -P -r`** 消除 40 秒 Modem DSP 崩溃，由内核 `qcom_pd_mapper` + `tqftpserv` 喂入 `wlanmdsp.mbn`，并在设备树加入 **`qcom,snoc-host-cap-8bit-quirk;`** 解决 `host capability request rejected: 1`。
 7. **原生 Docker 29 与 USB 应急串口**：补齐 `nft_fib_ipv4`/`xt_MASQUERADE` 模块并开启 `net.ipv4.ip_forward=1`；使用 USB ConfigFS IAD 复合设备（`ncm.usb0` + `acm.ttyGS0`）实现网卡 SSH 与 `COM` 串口同时免驱在线，防止网络配崩失联。
 8. **5 GHz Wi-Fi 射频供电轨与三星 SOFEG04 主线 DRM 亮灭屏**：将 `vreg_bob` / `vreg_l19a_3p3` / `vreg_l6a_1p3` 锁定至原厂工作电压（`3.52V` / `3.312V` / `1.304V`）并加载原厂 `bdwlan.bin`，9 ms 一次认证通过 5 GHz 80 MHz；移植主线 `panel-vivo-pd1809-sofeg04` + `CONFIG_DRM_MSM=m`，实现电源键短按真亮灭屏（亮屏显示 `tty1` 实时状态、灭屏彻底切断 `vddio/vci` 至 0 mW）。
-9. **电源键防双闪与 SoC 调度/超频/刷机难度复盘**：`x23-pwrkeyd` 通过 `EVIOCGRAB` 独占电源键并配合 `tty1` 预渲染，彻底消除内核 VT 抢占导致的“先亮再黑再亮”闪烁；实测 SDM670 6+2 大小核 EAS 调度与 `1.71 / 2.00 GHz` 睿频全正常（OSM 硬件锁死无法 CPU 超频，上游暂缺 `tsens` 软件温控节点）；并在文档第 8 章详细拆解了**为什么解锁 BL 后刷机依然这么麻烦**（明确区分了“状态位解锁固有边界”与“vivo 原厂 ABL / 4.9 内核反第三方暗桩 / 高通平台限制”的真实责任边界）。
+9. **电源键防双闪与 SoC 调度/超频/刷机难度复盘**：`x23-pwrkeyd` 通过 `EVIOCGRAB` 独占电源键并配合 `tty1` 预渲染，彻底消除内核 VT 抢占导致的“先亮再黑再亮”闪烁；实测 SDM670 6+2 大小核 EAS 调度与 `1.71 / 2.00 GHz` 睿频全正常（OSM 硬件锁死无法 CPU 超频；`v21` 已修复主线 `ufs-qcom` 将 SDM670 误限 `HS_GEAR2` 的 Bug，解锁 **`HS_GEAR3` 直读 `423.3 MB/s` 翻倍提速**，并完整移植 18 路 `tsens` SoC 核心温区与 `step_wise` 自动温控降频）；并在文档第 8 章详细拆解了**为什么解锁 BL 后刷机依然这么麻烦**（明确区分了“状态位解锁固有边界”与“vivo 原厂 ABL / 4.9 内核反第三方暗桩 / 高通平台限制”的真实责任边界）。
 
 ---
 
